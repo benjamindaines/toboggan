@@ -1,0 +1,4 @@
+# Processes started by cargo (tests, `cargo run`) read no user settings file, so the suite does not
+# depend on the machine's ~/.config/toboggan/config.env. A BKT_CONFIG already in the environment wins.
+[env]
+BKT_CONFIG = { value = "none", force = false }

@@ -69,7 +69,33 @@ pub fn generate(repo: &Path, out_dir: &Path) -> Result<Vec<String>> {
             out_root.display()
         );
     }
+    if set.is_empty() {
+        bail!(
+            "no compiled path under {} lies inside {}; --repo must be the source tree that was \
+             compiled (the build's KERNEL_DIR)",
+            out_root.display(),
+            repo_root.display()
+        );
+    }
     Ok(set.into_iter().collect())
+}
+
+/// Remove the prefix of a benos-kt run work tree from a repository-relative path.
+///
+/// A sweep or integrate pass compiles from its own linked work tree at
+/// `.git/benos-kernel-tool/<kind>/<name>/worktree/` inside the kernel repository, and Kbuild records
+/// absolute source paths for an out-of-tree build. Relative to the repository those paths therefore
+/// carry the work-tree prefix and would match no candidate path. Stripping it yields the tree-relative
+/// form. Paths without the prefix are returned unchanged.
+fn strip_run_worktree(rel: &str) -> &str {
+    let Some(rest) = rel.strip_prefix(".git/benos-kernel-tool/") else {
+        return rel;
+    };
+    let mut parts = rest.splitn(4, '/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(_kind), Some(_name), Some("worktree"), Some(path)) => path,
+        _ => rel,
+    }
 }
 
 /// One worker: pull directories from the queue until the walk is drained, reading each and parsing any
@@ -111,8 +137,9 @@ fn worker(walk: &Walk, out_root: &Path, repo_root: &Path) -> BTreeSet<String> {
                             let abs = normalize(out_root, &raw);
                             if let Ok(rel) = abs.strip_prefix(repo_root) {
                                 let s = rel.to_string_lossy().replace('\\', "/");
+                                let s = strip_run_worktree(&s);
                                 if !s.is_empty() {
-                                    set.insert(s);
+                                    set.insert(s.to_string());
                                 }
                             }
                         }
@@ -240,6 +267,30 @@ mod tests {
         assert!(!paths
             .iter()
             .any(|p| p.contains("-I") || p.contains("clang")));
+    }
+
+    #[test]
+    fn strips_run_worktree_prefix() {
+        assert_eq!(
+            strip_run_worktree(
+                ".git/benos-kernel-tool/runs/full-run/worktree/kernel/bpf/verifier.c"
+            ),
+            "kernel/bpf/verifier.c"
+        );
+        assert_eq!(
+            strip_run_worktree(
+                ".git/benos-kernel-tool/integrate/default/worktree/include/linux/bpf.h"
+            ),
+            "include/linux/bpf.h"
+        );
+        assert_eq!(
+            strip_run_worktree("kernel/bpf/verifier.c"),
+            "kernel/bpf/verifier.c"
+        );
+        assert_eq!(
+            strip_run_worktree(".git/benos-kernel-tool/runs/x/out/foo.c"),
+            ".git/benos-kernel-tool/runs/x/out/foo.c"
+        );
     }
 
     #[test]

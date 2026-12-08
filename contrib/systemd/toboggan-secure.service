@@ -1,0 +1,32 @@
+# systemd user unit for the toboggan secure worker. Optional: toboggan does not need systemd;
+# `toboggan -d` and the browser start the worker themselves (see README, "The secure worker").
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/toboggan
+#   cp contrib/systemd/toboggan-secure.service ~/.config/systemd/user/
+#   cp contrib/toboggan-secure.env.example ~/.config/toboggan/secure.env   # then edit it
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now toboggan-secure
+#
+# Logs: journalctl --user -u toboggan-secure -f
+# Without `loginctl enable-linger <user>`, the user manager (and this unit) stops at logout.
+
+[Unit]
+Description=toboggan secure worker (stacks and builds open CVE fixes)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/toboggan/secure.env
+# Paths in the env file are read relative to this directory.
+WorkingDirectory=%h
+ExecStart=/usr/bin/env toboggan secure --follow ${BKT_FOLLOW}
+# SIGINT lets the running build finish its stop and the state file be written.
+KillSignal=SIGINT
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=60
+Nice=19
+
+[Install]
+WantedBy=default.target

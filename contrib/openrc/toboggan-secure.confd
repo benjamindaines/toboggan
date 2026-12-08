@@ -1,0 +1,9 @@
+# /etc/conf.d/toboggan-secure
+# User the worker runs as (owns the kernel repository and the build directory). Required.
+TOBOGGAN_USER=ben
+# Env file with the BKT_* settings (default ~<user>/.config/toboggan/secure.env).
+#TOBOGGAN_ENV=/home/ben/.config/toboggan/secure.env
+# toboggan binary, absolute or on the PATH set in the env file.
+#TOBOGGAN_BIN=/home/ben/.local/bin/toboggan
+# Worker output (default /var/log/toboggan-secure.log).
+#TOBOGGAN_LOG=/var/log/toboggan-secure.log

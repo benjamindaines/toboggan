@@ -14,14 +14,27 @@ pub struct Commit {
     pub subject: String,
 }
 
-/// Run `git -C <repo> <args...>` and capture stdout. Non-zero exit is an error carrying stderr.
-fn git_out(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+/// A `git -C <repo>` command, for callers that need pipes or a non-default stdio arrangement
+/// (streaming `rev-list` into `diff-tree`, for instance). This is the only place outside this file
+/// and `gate.rs` that a git process is built; `ci/git-gate-check.sh` enforces it.
+pub fn cmd(repo: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(repo);
+    c
+}
+
+/// Run `git -C <repo> <args...>` and return the raw output whatever the exit status, for callers
+/// where a non-zero exit is an expected answer rather than a failure.
+pub fn run(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
+    cmd(repo)
         .args(args)
         .output()
-        .with_context(|| format!("spawning git {}", args.join(" ")))?;
+        .with_context(|| format!("spawning git {}", args.join(" ")))
+}
+
+/// Run `git -C <repo> <args...>` and capture stdout. Non-zero exit is an error carrying stderr.
+pub fn git_out(repo: &Path, args: &[&str]) -> Result<String> {
+    let out = run(repo, args)?;
     if !out.status.success() {
         bail!(
             "git {} failed ({}): {}",
@@ -37,9 +50,7 @@ fn git_out(repo: &Path, args: &[&str]) -> Result<String> {
 /// a non-zero exit is an expected outcome (cherry-pick of a conflicting or empty commit) rather than a
 /// failure.
 fn git_status(repo: &Path, args: &[&str]) -> Result<std::process::ExitStatus> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let status = cmd(repo)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -142,6 +153,57 @@ pub fn changed_paths(repo: &Path, rev: &str) -> Result<Vec<String>> {
         .filter(|l| !l.is_empty())
         .map(String::from)
         .collect())
+}
+
+/// The paths changed by each of `shas`, read in one `git log --no-walk --stdin --name-only` pass
+/// (renames as delete plus add, as in `changed_paths`). Commits git does not report are absent from
+/// the map.
+pub fn changed_paths_many(
+    repo: &Path,
+    shas: &[String],
+) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut map = std::collections::HashMap::new();
+    if shas.is_empty() {
+        return Ok(map);
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--no-renames",
+            "--name-only",
+            "--format=%x1e%H",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawning git log for changed paths")?;
+    let mut stdin = child.stdin.take().context("changed-paths stdin")?;
+    let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child.wait_with_output().context("reading changed paths")?;
+    let _ = writer.join();
+    for entry in String::from_utf8_lossy(&out.stdout).split('\u{1e}') {
+        let mut lines = entry.lines();
+        let Some(sha) = lines.next().map(str::trim).filter(|s| s.len() >= 40) else {
+            continue;
+        };
+        let paths: Vec<String> = lines
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        map.insert(sha.to_string(), paths);
+    }
+    Ok(map)
 }
 
 /// Add a detached work tree at `path`, checked out at `at`. A pre-existing tree at the same path is
@@ -254,10 +316,403 @@ pub fn revert_set(worktree: &Path, revs: &[String]) -> Result<ApplyOutcome> {
     }
 }
 
+/// The merge base of `a` and `b`.
+pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", a, b])
+        .output()
+        .context("spawning git merge-base")?;
+    if !out.status.success() {
+        bail!("no merge base between {a} and {b}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The members of `shas` that are ancestors of `base` (or `base` itself), found with one walk of
+/// the base's history instead of one `git merge-base --is-ancestor` per sha. Shas the repository
+/// does not have are left out without walking. Answers are kept in
+/// `<git-common-dir>/benos-kernel-tool/ancestry/<base>` (a base's ancestry never changes), so a
+/// later call for the same base walks only for shas not asked about before.
+pub fn ancestors_among(
+    repo: &Path,
+    base: &str,
+    shas: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<String>> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let base = resolve(repo, base)?;
+    let cache = common_dir(repo)
+        .ok()
+        .map(|d| d.join("benos-kernel-tool").join("ancestry").join(&base));
+    let mut known: HashMap<String, bool> = HashMap::new();
+    if let Some(text) = cache.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        for l in text.lines() {
+            if let Some((sha, v)) = l.split_once(' ') {
+                known.insert(sha.to_string(), v == "1");
+            }
+        }
+    }
+    let mut todo: Vec<String> = shas
+        .iter()
+        .filter(|s| !known.contains_key(*s))
+        .cloned()
+        .collect();
+    let mut found: HashMap<String, bool> = HashMap::new();
+    if !todo.is_empty() {
+        // Which of them exist (one `cat-file --batch-check`); a missing one is no ancestor.
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawning git cat-file")?;
+        let mut stdin = child.stdin.take().context("cat-file stdin")?;
+        let input: String = todo.iter().map(|s| format!("{s}\n")).collect();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let out = child.wait_with_output().context("reading cat-file")?;
+        let _ = writer.join();
+        let present: HashSet<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_suffix(" commit"))
+            .map(String::from)
+            .collect();
+        for s in &todo {
+            if !present.contains(s) {
+                found.insert(s.clone(), false);
+            }
+        }
+        todo.retain(|s| present.contains(s));
+    }
+    if !todo.is_empty() {
+        // One walk of the base's history; it stops once every sha asked about has been seen.
+        let mut want: HashSet<String> = todo.iter().cloned().collect();
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-list", &base])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawning git rev-list")?;
+        let stdout = child.stdout.take().context("rev-list pipe")?;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if want.remove(line.trim()) {
+                found.insert(line.trim().to_string(), true);
+                if want.is_empty() {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        for s in want {
+            found.insert(s, false);
+        }
+    }
+    if let (Some(path), false) = (&cache, found.is_empty()) {
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let text: String = found
+                .iter()
+                .map(|(s, v)| format!("{s} {}\n", if *v { 1 } else { 0 }))
+                .collect();
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+    known.extend(found);
+    Ok(shas
+        .iter()
+        .filter(|s| known.get(*s) == Some(&true))
+        .cloned()
+        .collect())
+}
+
 /// Whether `a` is an ancestor of `b` (`git merge-base --is-ancestor`). Used to order revert targets
-/// oldest-first so the search range spans every target's descendants.
+/// oldest-first so the search range spans every target's descendants, and by the gate to tell a
+/// fast-forward from a move that would drop commits.
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(git_status(repo, &["merge-base", "--is-ancestor", a, b])?.success())
+}
+
+/// The given shas in topological order, oldest first, restricted to those not already reachable from
+/// `base`. A commit of the set that is an ancestor of the base (already landed) is omitted. Used to stack
+/// a chosen candidate set in upstream order regardless of the order it was supplied in.
+pub fn order_oldest_first(repo: &Path, base: &str, shas: &[String]) -> Result<Vec<String>> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let want: std::collections::HashSet<&str> = shas.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = vec!["rev-list", "--reverse", "--topo-order"];
+    args.extend(shas.iter().map(String::as_str));
+    args.push("--not");
+    args.push(base);
+    let out = git_out(repo, &args)?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| want.contains(l))
+        .map(String::from)
+        .collect())
+}
+
+/// Outcome of stacking one commit onto the integration work tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackStep {
+    /// Applied and committed; the stack grew by one.
+    Committed,
+    /// The change is already present in the stack; nothing was committed.
+    Empty,
+    /// The change does not apply on top of the stack so far; `files` lists the unmerged paths.
+    Conflict { files: Vec<String> },
+}
+
+/// Which way a commit is carried onto a stack: applied forward, or its reverse applied. Serialized
+/// as `pick` / `revert` (the secure worker's saved progress stores it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Pick,
+    Revert,
+}
+
+/// Apply `rev` (forward or reversed) onto the work tree's HEAD and commit it with `message`, keeping the
+/// original author for a pick. A conflict is backed out, leaving the stack as it was, so the caller can
+/// record it and carry on with the next commit; an empty result commits nothing.
+pub fn stack_commit(
+    worktree: &Path,
+    rev: &str,
+    direction: Direction,
+    message: &str,
+) -> Result<StackStep> {
+    let verb = match direction {
+        Direction::Pick => "cherry-pick",
+        Direction::Revert => "revert",
+    };
+    let _ = git_status(worktree, &[verb, "--no-commit", rev])?;
+    let unmerged = unmerged_files(worktree)?;
+    if !unmerged.is_empty() {
+        let _ = git_status(worktree, &[verb, "--abort"]);
+        git_out(worktree, &["reset", "-q", "--hard", "HEAD"])?;
+        git_out(worktree, &["clean", "-fdq"])?;
+        return Ok(StackStep::Conflict { files: unmerged });
+    }
+    if staged_is_empty(worktree)? {
+        let _ = git_status(worktree, &[verb, "--abort"]);
+        git_out(worktree, &["reset", "-q", "--hard", "HEAD"])?;
+        return Ok(StackStep::Empty);
+    }
+    match direction {
+        // `-C` carries the original author and date; the message is then replaced (amend keeps the
+        // author) to add the provenance trailer.
+        Direction::Pick => {
+            git_out(worktree, &["commit", "-q", "--no-verify", "-C", rev])?;
+            git_out(
+                worktree,
+                &["commit", "-q", "--no-verify", "--amend", "-m", message],
+            )?;
+        }
+        Direction::Revert => {
+            git_out(worktree, &["commit", "-q", "--no-verify", "-m", message])?;
+        }
+    }
+    let _ = git_status(worktree, &[verb, "--quit"]);
+    Ok(StackStep::Committed)
+}
+
+/// Full commit shas for abbreviated ones, one `git cat-file --batch-check` for all; a short sha
+/// that is missing or ambiguous is left out.
+pub fn resolve_shorts(
+    repo: &Path,
+    shorts: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut child = cmd(repo)
+        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawning git cat-file")?;
+    let mut stdin = child.stdin.take().context("cat-file stdin")?;
+    let input: String = shorts.iter().map(|s| format!("{s}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child.wait_with_output().context("reading git cat-file")?;
+    let _ = writer.join();
+    // One output line per input line, in order: `<full> commit`, or `<input> missing|ambiguous`.
+    Ok(shorts
+        .iter()
+        .zip(String::from_utf8_lossy(&out.stdout).lines())
+        .filter_map(|(s, l)| {
+            let (full, kind) = l.split_once(' ')?;
+            (kind == "commit" && full.len() == 40).then(|| (s.clone(), full.to_string()))
+        })
+        .collect())
+}
+
+/// The first twelve characters of a sha (the whole string when shorter): the one short form used in
+/// every message, ref name and report.
+pub fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// The full commit message of `rev`.
+pub fn message(repo: &Path, rev: &str) -> Result<String> {
+    git_out(repo, &["log", "-1", "--format=%B", rev])
+}
+
+/// Write `base..HEAD` of a work tree as a numbered patch series into `out_dir`, numbering from
+/// `start`, and return the patch paths in order (`git format-patch` prints each name it writes).
+pub fn format_patch(
+    worktree: &Path,
+    base: &str,
+    out_dir: &Path,
+    start: usize,
+) -> Result<Vec<PathBuf>> {
+    let out = git_out(
+        worktree,
+        &[
+            "format-patch",
+            "--no-signature",
+            "--start-number",
+            &start.to_string(),
+            "-o",
+            &out_dir.to_string_lossy(),
+            &format!("{base}..HEAD"),
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// `base..HEAD` of a work tree as one mbox (`git format-patch --stdout`), for `git am`.
+pub fn format_patch_stdout(worktree: &Path, base: &str) -> Result<String> {
+    git_out(
+        worktree,
+        &[
+            "format-patch",
+            "--stdout",
+            "--no-signature",
+            &format!("{base}..HEAD"),
+        ],
+    )
+}
+
+/// The given shas newest first: each comes before every one of the others that is its ancestor, so
+/// reverting them in this order never reverts a commit before a later one built on it. Pairwise
+/// ancestry checks; meant for a hand-picked set, not a whole range.
+pub fn order_newest_first(repo: &Path, shas: &[String]) -> Result<Vec<String>> {
+    let mut left: Vec<String> = shas.to_vec();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let mut pick = 0;
+        'next: for (i, a) in left.iter().enumerate() {
+            for (j, b) in left.iter().enumerate() {
+                if i != j && a != b && is_ancestor(repo, a, b)? {
+                    continue 'next;
+                }
+            }
+            pick = i;
+            break;
+        }
+        out.push(left.remove(pick));
+    }
+    Ok(out)
+}
+
+/// The all-zero object id: as the expected old value of `update-ref`, it means "must not exist".
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Move the full ref `name` to `new` only if it currently holds `old` (`None`: only if it does not
+/// exist), recording `reflog`. Returns false when the ref held something else. Plumbing for
+/// `gate.rs`; nothing else calls it.
+pub(crate) fn update_ref_cas(
+    repo: &Path,
+    name: &str,
+    new: &str,
+    old: Option<&str>,
+    reflog: &str,
+) -> Result<bool> {
+    let out = run(
+        repo,
+        &[
+            "update-ref",
+            "-m",
+            reflog,
+            name,
+            new,
+            old.unwrap_or(ZERO_OID),
+        ],
+    )?;
+    Ok(out.status.success())
+}
+
+/// Delete the full ref `name` only if it currently holds `old`. Plumbing for `gate.rs`.
+pub(crate) fn delete_ref_cas(repo: &Path, name: &str, old: &str) -> Result<bool> {
+    Ok(run(repo, &["update-ref", "-d", name, old])?
+        .status
+        .success())
+}
+
+/// The object a full ref name points at, `None` when the ref does not exist.
+pub fn ref_value(repo: &Path, name: &str) -> Result<Option<String>> {
+    let out = run(repo, &["rev-parse", "--verify", "--quiet", name])?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// The checked-out branch's full ref name (`refs/heads/…`), `None` when HEAD is detached.
+pub fn head_ref(repo: &Path) -> Result<Option<String>> {
+    let out = run(repo, &["symbolic-ref", "-q", "HEAD"])?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// The checked-out branch's short name, `None` when HEAD is detached.
+pub fn current_branch(repo: &Path) -> Result<Option<String>> {
+    Ok(head_ref(repo)?.map(|r| r.strip_prefix("refs/heads/").unwrap_or(&r).to_string()))
+}
+
+/// `git for-each-ref --format=<format> <patterns...>`, one line per ref.
+pub fn for_each_ref(repo: &Path, format: &str, patterns: &[&str]) -> Result<Vec<String>> {
+    let mut args = vec!["for-each-ref", "--format", format];
+    args.extend_from_slice(patterns);
+    Ok(git_out(repo, &args)?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The current HEAD of a work tree as a full sha.
+pub fn worktree_head(worktree: &Path) -> Result<String> {
+    Ok(git_out(worktree, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string())
 }
 
 /// The current HEAD commit, resolved to a full object id.
@@ -278,11 +733,78 @@ pub struct RangeCommit {
 /// not a revert candidate, and its touch of a file is the merge carrying another commit's change, not a
 /// dependency of its own.
 pub fn log_range(repo: &Path, spec: &str) -> Result<Vec<RangeCommit>> {
-    let fmt = "%H%x1f%h%x1f%s%x1f%b%x1e";
     let out = git_out(
         repo,
-        &["log", "--no-merges", &format!("--format={fmt}"), spec],
+        &["log", "--no-merges", &format!("--format={RANGE_FMT}"), spec],
     )?;
+    Ok(parse_range_log(&out))
+}
+
+/// `git log` format read by `parse_range_log`: unit separators between fields, a record separator
+/// after each commit.
+const RANGE_FMT: &str = "%H%x1f%h%x1f%s%x1f%b%x1e";
+
+/// The commits on `branch` that `into` holds neither as the same commit nor as a patch-identical
+/// copy (`git log --cherry-pick --right-only into...branch`), newest first, merges excluded. A
+/// commit carried into `into` under another sha (rebased, or picked again) is therefore not
+/// reported as unmerged. The patch match is the survey's (`survey::unmatched_right`): cached patch
+/// ids over several processes, instead of one single-threaded `git log --cherry-pick`.
+pub fn log_unmerged(repo: &Path, into: &str, branch: &str) -> Result<Vec<RangeCommit>> {
+    let shas = crate::survey::unmatched_right(repo, into, branch)?;
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["log", "--no-walk=unsorted", "--stdin"])
+        .arg(format!("--format={RANGE_FMT}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning git log for unmerged commits")?;
+    let mut stdin = child.stdin.take().context("git log stdin")?;
+    let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child
+        .wait_with_output()
+        .context("reading unmerged commits")?;
+    let _ = writer.join();
+    if !out.status.success() {
+        anyhow::bail!(
+            "git log failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(parse_range_log(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Local branch names under `prefix` (for example `toboggan/`), sorted by name.
+pub fn branches_under(repo: &Path, prefix: &str) -> Result<Vec<String>> {
+    let pattern = format!("refs/heads/{}", prefix.trim_end_matches('/'));
+    let out = git_out(
+        repo,
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname:short)",
+            &pattern,
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+fn parse_range_log(out: &str) -> Vec<RangeCommit> {
     let mut v = Vec::new();
     for rec in out.split('\u{1e}') {
         let rec = rec.trim_start_matches('\n');
@@ -306,7 +828,7 @@ pub fn log_range(repo: &Path, spec: &str) -> Result<Vec<RangeCommit>> {
             body,
         });
     }
-    Ok(v)
+    v
 }
 
 /// The shas in `spec` whose commit touched any of `paths`, via a path-limited `git log`. Returns an empty
@@ -344,4 +866,49 @@ fn unmerged_files(worktree: &Path) -> Result<Vec<String>> {
 fn staged_is_empty(worktree: &Path) -> Result<bool> {
     let status = git_status(worktree, &["diff", "--cached", "--quiet"])?;
     Ok(status.success())
+}
+
+/// The stable patch id of `rev` (`git show <rev> | git patch-id --stable`): equal for two commits
+/// that make the same change, whatever their parents or messages. `None` for a commit with no diff.
+pub fn patch_id(repo: &Path, rev: &str) -> Result<Option<String>> {
+    let show = git_out(
+        repo,
+        &[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--pretty=format:",
+            rev,
+        ],
+    )?;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["patch-id", "--stable"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("spawning git patch-id")?;
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().context("git patch-id stdin")?;
+        stdin
+            .write_all(show.as_bytes())
+            .context("writing to git patch-id")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("waiting for git patch-id")?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(String::from))
+}
+
+/// The number of non-merge commits in `spec` (`git rev-list --count --no-merges`).
+pub fn count(repo: &Path, spec: &str) -> Result<usize> {
+    let out = git_out(repo, &["rev-list", "--count", "--no-merges", spec])?;
+    out.trim()
+        .parse()
+        .with_context(|| format!("counting {spec}: {}", out.trim()))
 }

@@ -1,0 +1,49 @@
+#!/sbin/openrc-run
+# OpenRC service for the toboggan secure worker, supervised by supervise-daemon.
+# Optional: toboggan does not need an init system; `toboggan -d` detaches the worker by itself.
+#
+# Install (as root):
+#   cp contrib/openrc/toboggan-secure /etc/init.d/
+#   cp contrib/openrc/toboggan-secure.confd /etc/conf.d/toboggan-secure   # set TOBOGGAN_USER
+#   cp contrib/toboggan-secure.env.example ~<user>/.config/toboggan/secure.env   # then edit it
+#   rc-update add toboggan-secure default
+#   rc-service toboggan-secure start
+#
+# Several repositories: symlink the script as toboggan-secure.<name> and give each its own
+# /etc/conf.d/toboggan-secure.<name> with its own TOBOGGAN_ENV.
+
+description="toboggan secure worker (stacks and builds open CVE fixes)"
+
+: "${TOBOGGAN_USER:?set TOBOGGAN_USER in /etc/conf.d/${RC_SVCNAME}}"
+: "${TOBOGGAN_HOME:=$(getent passwd "${TOBOGGAN_USER}" | cut -d: -f6)}"
+: "${TOBOGGAN_ENV:=${TOBOGGAN_HOME}/.config/toboggan/secure.env}"
+: "${TOBOGGAN_BIN:=toboggan}"
+: "${TOBOGGAN_LOG:=/var/log/${RC_SVCNAME}.log}"
+
+supervisor=supervise-daemon
+command="/bin/sh"
+# The env file is sourced in the worker's own shell so every BKT_* setting (and PATH) reaches it.
+command_args="-c 'set -a; . \"\$1\"; set +a; exec \"\$2\" secure --follow \"\${BKT_FOLLOW:-HEAD}\"' \
+sh '${TOBOGGAN_ENV}' '${TOBOGGAN_BIN}'"
+command_user="${TOBOGGAN_USER}"
+directory="${TOBOGGAN_HOME}"
+output_log="${TOBOGGAN_LOG}"
+error_log="${TOBOGGAN_LOG}"
+# SIGINT lets the running build finish its stop and the state file be written.
+retry="SIGINT/120/SIGTERM/10"
+respawn_delay=60
+respawn_max=5
+respawn_period=3600
+
+depend() {
+	need localmount
+	after net
+}
+
+start_pre() {
+	checkpath --file --owner "${TOBOGGAN_USER}" --mode 0640 "${TOBOGGAN_LOG}"
+	[ -r "${TOBOGGAN_ENV}" ] || {
+		eerror "${TOBOGGAN_ENV} not readable"
+		return 1
+	}
+}

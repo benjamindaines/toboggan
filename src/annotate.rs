@@ -18,7 +18,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Security-relevant facts about one candidate, all derived without applying or building it.
 #[derive(Debug, Clone, Default)]
@@ -86,6 +86,13 @@ fn upstream_sha(line: &str) -> Option<String> {
     }
 }
 
+/// The short sha of a `bkt-stack <12 hex>` subject (the whole message of a stack commit made by
+/// integrate before it kept the original message and a `cherry picked from` trailer).
+pub fn bkt_stack_short(body: &str) -> Option<&str> {
+    let short = body.lines().next()?.trim().strip_prefix("bkt-stack ")?;
+    (short.len() == 12 && short.bytes().all(|b| b.is_ascii_hexdigit())).then_some(short)
+}
+
 /// Whether a line is a `Fixes:` trailer. `get` is used rather than a byte slice so a multi-byte leading
 /// character (a commit message need not be ASCII) cannot split a char boundary and panic; the `Fixes:`
 /// prefix is itself ASCII, so when the line does begin with it byte 6 is always a valid boundary.
@@ -122,9 +129,14 @@ fn is_cc_stable_trailer(line: &str) -> bool {
 
 /// A commit-sha to CVE-id index built from a local vulns checkout, split into fixing and introducing
 /// commits so the two are never conflated.
+#[derive(Clone)]
 pub struct CveIndex {
     fix: HashMap<String, Vec<String>>,
     introduce: HashMap<String, Vec<String>>,
+    /// CVE -> the commits that introduced it (any branch).
+    introducers: HashMap<String, Vec<String>>,
+    /// CVEs with a `.dyad` line whose introducer is `0` (present since before git history).
+    since_forever: HashSet<String>,
 }
 
 impl CveIndex {
@@ -144,7 +156,12 @@ impl CveIndex {
         let mut idx = CveIndex {
             fix: HashMap::new(),
             introduce: HashMap::new(),
+            introducers: HashMap::new(),
+            since_forever: HashSet::new(),
         };
+        // Only `.dyad` and `.sha1` files are read (the `.json` and `.mbox` beside them are larger and
+        // unused); the reads are spread over the machine's cores, then indexed in one pass.
+        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
             let entries = match std::fs::read_dir(&dir) {
@@ -153,30 +170,47 @@ impl CveIndex {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push(path);
                     continue;
                 }
-                let name = match path.file_name().and_then(|n| n.to_str()) {
-                    Some(n) => n,
-                    None => continue,
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
                 };
-                let cve = match cve_id_in(name) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let text = match std::fs::read_to_string(&path) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                if name.ends_with(".dyad") {
-                    idx.ingest_dyad(&cve, &text);
-                } else if name.ends_with(".sha1") {
-                    // The mainline fix sha, one per file.
-                    if let Some(sha) = hex40(text.trim()) {
-                        add(&mut idx.fix, sha, &cve);
-                    }
+                let dyad = name.ends_with(".dyad");
+                if !dyad && !name.ends_with(".sha1") {
+                    continue;
                 }
+                if let Some(cve) = cve_id_in(name) {
+                    files.push((cve, path, dyad));
+                }
+            }
+        }
+        let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = files.len().div_ceil(jobs).max(1);
+        let texts: Vec<Option<String>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|c| {
+                    sc.spawn(move || {
+                        c.iter()
+                            .map(|(_, p, _)| std::fs::read_to_string(p).ok())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for ((cve, _, dyad), text) in files.iter().zip(texts) {
+            let Some(text) = text else { continue };
+            if *dyad {
+                idx.ingest_dyad(cve, &text);
+            } else if let Some(sha) = hex40(text.trim()) {
+                // The mainline fix sha, one per file.
+                add(&mut idx.fix, sha, cve);
             }
         }
         Ok(idx)
@@ -194,7 +228,10 @@ impl CveIndex {
                 continue;
             }
             if let Some(sha) = hex40(fields[1]) {
-                add(&mut self.introduce, sha, cve);
+                add(&mut self.introduce, sha.clone(), cve);
+                add(&mut self.introducers, cve.to_string(), &sha);
+            } else if fields[1].trim() == "0" {
+                self.since_forever.insert(cve.to_string());
             }
             if let Some(sha) = hex40(fields[3]) {
                 add(&mut self.fix, sha, cve);
@@ -210,6 +247,15 @@ impl CveIndex {
     /// CVE identifiers the given shas introduce, de-duplicated and sorted.
     pub fn introduces(&self, shas: &[String]) -> Vec<String> {
         lookup_many(&self.introduce, shas)
+    }
+
+    /// The commits recorded as introducing `cve`, and whether some branch has it since before git
+    /// history (introducer `0`).
+    pub fn introducers_of(&self, cve: &str) -> (&[String], bool) {
+        (
+            self.introducers.get(cve).map_or(&[][..], Vec::as_slice),
+            self.since_forever.contains(cve),
+        )
     }
 
     /// Distinct fixing and introducing shas indexed, for a one-line load report.
@@ -284,8 +330,8 @@ fn is_hex(b: u8) -> bool {
 
 /// Load the message of a commit for annotation. Separated so the spine depends on one entry point.
 pub fn annotate_commit(repo: &Path, sha: &str, index: Option<&CveIndex>) -> Result<Annotation> {
-    let message =
-        commit_message(repo, sha).with_context(|| format!("reading commit message for {sha}"))?;
+    let message = crate::git::message(repo, sha)
+        .with_context(|| format!("reading commit message for {sha}"))?;
     let mut ann = from_message(&message);
     if let Some(idx) = index {
         // Match both the candidate's own sha and any upstream shas it records: a candidate can be the
@@ -298,23 +344,6 @@ pub fn annotate_commit(repo: &Path, sha: &str, index: Option<&CveIndex>) -> Resu
         ann.cve_introduces = idx.introduces(&lookup);
     }
     Ok(ann)
-}
-
-/// The full commit message (`git show -s --format=%B`).
-fn commit_message(repo: &Path, sha: &str) -> Result<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["show", "-s", "--format=%B", sha])
-        .output()
-        .with_context(|| format!("git show {sha}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git show {sha} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -392,6 +421,8 @@ mod tests {
         let mut idx = CveIndex {
             fix: HashMap::new(),
             introduce: HashMap::new(),
+            introducers: HashMap::new(),
+            since_forever: HashSet::new(),
         };
         // introduced_ver:introduced_sha:fixed_ver:fixed_sha
         idx.ingest_dyad(

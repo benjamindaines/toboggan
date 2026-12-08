@@ -17,6 +17,9 @@ use std::path::Path;
 pub enum Status {
     /// Applied cleanly and the build command succeeded.
     Builds,
+    /// Applied cleanly; not built (an apply-only check). A build candidate: whether it builds is
+    /// settled when it goes into a batch.
+    Applies,
     /// Applied cleanly but the build command failed.
     BuildBreaks,
     /// Applied cleanly but the build exceeded the timeout.
@@ -36,6 +39,7 @@ impl Status {
     pub fn label(&self) -> &'static str {
         match self {
             Status::Builds => "builds",
+            Status::Applies => "applies",
             Status::BuildBreaks => "build-breaks",
             Status::BuildTimeout => "build-timeout",
             Status::Conflict => "conflict",

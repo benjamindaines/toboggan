@@ -182,6 +182,55 @@ fn resumes_without_redo() {
 }
 
 #[test]
+fn moved_base_refuses_stale_resume() {
+    // A results file is a snapshot of one base. Re-running the same run directory against a different base
+    // must refuse rather than skip candidates on their stale verdicts; --redo overrides.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    init_repo(repo);
+    let base0 = commit_file(repo, "a.txt", "alpha\n", "base0");
+    let c1 = commit_file(repo, "a.txt", "alpha\none\n", "candidate one");
+    // A second, distinct base (a later commit; a different sha than base0).
+    let base1 = commit_file(repo, "z.txt", "zeta\n", "base1");
+
+    let list_path = tmp.path().join("cands.txt");
+    std::fs::write(&list_path, format!("{c1}\n")).unwrap();
+    let run_dir = tmp.path().join("run");
+    let bin = env!("CARGO_BIN_EXE_benos-kt");
+    let run = |base: &str, extra: &[&str]| {
+        let mut a = vec![
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            base,
+            "--candidates",
+            list_path.to_str().unwrap(),
+            "--build-cmd",
+            "true",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--skip-baseline",
+        ];
+        a.extend_from_slice(extra);
+        Command::new(bin).args(&a).output().unwrap()
+    };
+
+    // First run establishes the results against base0.
+    assert!(run(&base0, &[]).status.success());
+    // Re-running against a different base must fail with the stale-base message.
+    let moved = run(&base1, &[]);
+    assert!(!moved.status.success(), "moved base should be refused");
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("tied to its base"),
+        "stderr should explain the base mismatch: {}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    // --redo overrides the guard.
+    assert!(run(&base1, &["--redo"]).status.success());
+}
+
+#[test]
 fn ignore_paths_classifies_irrelevant() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
@@ -487,4 +536,130 @@ fn cve_annotation_joins_from_vulns_dir() {
     // The candidate fixes the CVE; it must not be reported as introducing one.
     assert!(v["cve_introduces"].as_array().is_none_or(|a| a.is_empty()));
     assert_eq!(v["cc_stable"], true);
+}
+
+#[test]
+fn missing_compiled_set_is_generated_from_the_baseline_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    commit_file(&repo, "a.c", "int a;\n", "base a");
+    let base = commit_file(&repo, "b.c", "int b;\n", "base b");
+
+    // Candidate 1 touches a.c, which the fake build "compiles"; candidate 2 touches b.c, which it does not.
+    let touches_a = commit_file(&repo, "a.c", "int a;\nint a2;\n", "change a");
+    git(&repo, &["checkout", "-q", base.as_str()]);
+    let touches_b = commit_file(&repo, "b.c", "int b;\nint b2;\n", "change b");
+
+    // The fake build writes a Kbuild-style .cmd under $BKT_RUNDIR/out naming the work tree's a.c by
+    // absolute path, as an out-of-tree Kbuild build does.
+    let build = "mkdir -p \"$BKT_RUNDIR/out\" && \
+                 printf 'source_a.o := %s/a.c\\n' \"$BKT_WORKTREE\" > \"$BKT_RUNDIR/out/.a.o.cmd\"";
+
+    let list_path = tmp.path().join("cands.txt");
+    std::fs::write(&list_path, format!("{touches_a}\n{touches_b}\n")).unwrap();
+    let compiled = tmp.path().join("compiled.txt");
+    let run_dir = tmp.path().join("run");
+    let bin = env!("CARGO_BIN_EXE_benos-kt");
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--candidates",
+        ])
+        .arg(&list_path)
+        .args(["--build-cmd", build, "--run-dir"])
+        .arg(&run_dir)
+        .arg("--compiled-set")
+        .arg(&compiled)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(std::fs::read_to_string(&compiled).unwrap(), "a.c\n");
+    let results = std::fs::read_to_string(run_dir.join("results.jsonl")).unwrap();
+    let status_of = |sha: &str| {
+        results
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["candidate"] == sha)
+            .map(|v| v["status"].as_str().unwrap().to_string())
+            .unwrap_or_else(|| panic!("no result for {sha}"))
+    };
+    assert_eq!(status_of(&touches_a), "builds");
+    assert_eq!(status_of(&touches_b), "irrelevant");
+}
+
+#[test]
+fn resume_reapplies_changed_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let base = commit_file(&repo, "a.c", "int a;\n", "base");
+    let touches_a = commit_file(&repo, "a.c", "int a;\nint a2;\n", "change a");
+    git(&repo, &["checkout", "-q", base.as_str()]);
+    let touches_b = commit_file(&repo, "b.c", "int b;\n", "add b");
+
+    let list_path = tmp.path().join("cands.txt");
+    std::fs::write(&list_path, format!("{touches_a}\n{touches_b}\n")).unwrap();
+    let run_dir = tmp.path().join("run");
+    let set_path = tmp.path().join("compiled.txt");
+    let bin = env!("CARGO_BIN_EXE_benos-kt");
+    let run = |set: &str| {
+        std::fs::write(&set_path, set).unwrap();
+        let out = Command::new(bin)
+            .args([
+                "run",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                &base,
+                "--candidates",
+            ])
+            .arg(&list_path)
+            .args(["--build-cmd", "true", "--skip-baseline", "--run-dir"])
+            .arg(&run_dir)
+            .arg("--compiled-set")
+            .arg(&set_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let status_of = |sha: &str| {
+        let results = std::fs::read_to_string(run_dir.join("results.jsonl")).unwrap();
+        results
+            .lines()
+            .rev()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["candidate"] == sha)
+            .map(|v| v["status"].as_str().unwrap().to_string())
+            .unwrap_or_else(|| panic!("no result for {sha}"))
+    };
+
+    // A wrong set marks both candidates irrelevant.
+    run("wrong/path.c\n");
+    assert_eq!(status_of(&touches_a), "irrelevant");
+    assert_eq!(status_of(&touches_b), "irrelevant");
+
+    // Corrected set, no --redo: a.c now passes and is re-evaluated; b.c stays irrelevant.
+    run("a.c\n");
+    assert_eq!(status_of(&touches_a), "builds");
+    assert_eq!(status_of(&touches_b), "irrelevant");
+
+    // A set that no longer includes a.c filters the recorded build without --redo.
+    run("other.c\n");
+    assert_eq!(status_of(&touches_a), "irrelevant");
 }
