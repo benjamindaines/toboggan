@@ -1,3 +1,5 @@
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/toboreport.jpg?raw=true)
+
 ![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/tobo_.jpg?raw=true)
 
 # toboggan
