@@ -6,11 +6,6 @@ Backport triage for ACK android12-5.10 fixes into the Q25 kernel. For each candi
 resets a reused work tree to the target base, cherry-picks the candidate, and — when it applies cleanly
 — runs a configurable build command, then classifies the outcome.
 
-## Status (out of date, needs to be updated)
-
-Phase 1 of the build order (apply → build → classify) is implemented. Candidate
-generation/ranking (CVE join, relevance) and the TUI front-end (gitomic's commit browser, reused) are
-not yet built.
 
 ## Classification
 
@@ -25,6 +20,146 @@ not yet built.
 
 ## Usage
 
+```
+Apply, build, classify ACK 5.10 backport candidates.
+
+With no subcommand the interactive browser opens (the browse options below apply); the subcommands run unattended.
+
+Usage: toboggan [OPTIONS]
+       toboggan <COMMAND>
+
+Commands:
+  browse         Open the interactive browser (the default when no subcommand is given)
+  run            Apply, build, and classify candidates onto a base
+  report         Print a summary table over a results file
+  list           List the commits around the base, upstream above and history below, joined with a sweep's results; the text form of the browser's list
+  revert-impact  Report what else a revert would implicate: reverse Fixes links, moot CVE fixes, path overlap, and whether the combined revert applies cleanly
+  compiled-set   Emit the set of kernel-tree files that went into a build, from its Kbuild `.cmd` files, for use as the sweep's `--compiled-set` relevance filter
+  integrate      Stack a chosen candidate set onto a base in upstream order and build it once, to check the whole selection applies and builds together; on a conflict or break, suggest commits that touch the affected files
+  export         Write a patch series that carries chosen commits onto the base: reverts of commits in the base and picks of upstream commits, each as its own patch. Nothing is built
+  cves           CVE triage of the tree: every CVE an in-tree commit introduces, worst first (to revert, open with a fix upstream, patched), and the fixes on offer upstream
+  pending        List the upstream commits that the toboggan/* side branches carry and the checked-out branch does not hold yet, as a candidate list: `run --candidates <file> --redo` sweeps them again, `export --list <file>` rebuilds the stack (reverts included)
+  squish         Flatten several side branches (by default every toboggan/* branch) into one new branch on the base: every distinct commit replayed once, in each branch's own order, branch by branch. Halts with a report at the first conflict or build failure; writes only a new branch
+  merge          Merge a tested side branch (an export or integrate branch) into the checked-out branch with `git merge --no-ff`, keeping each commit's author and message. Refuses a detached HEAD, an operation in progress, and uncommitted changes to tracked files; never pushes
+  build-safe     Exit 0 when nothing toboggan is running in the repository holds state that a reset, clean or checkout of it could destroy; otherwise list the running jobs and exit 1. For build scripts to call before they reset the tree. Called from a job's own build (BKT_WORKTREE set), that job is not counted
+  secure         Secure every open CVE in the build on one stack (branch toboggan-secure): upstream CVE fixes picked below and above the high-water mark in alternating batches, introducers with no fix reverted, each batch built once and bisected on a break. Resumes per base; SIGUSR1 pauses, SIGUSR2 resumes. Report in <git-common-dir>/benos-kernel-tool/secure/report.txt
+  reset          Clear toboggan's state in the repository, asking before each step: stop the secure worker, move <git-common-dir>/benos-kernel-tool aside (benos-kernel-tool.old-<time>), prune git's work tree registry, delete each toboggan ref (shas listed in refs.txt)
+  worker         Query or steer the running secure worker over its control socket: `status` (prints its status as JSON), `pause`, `resume`, `stop`. Exit 1 when no worker answers
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --repo <REPO>
+          Repository to operate in
+          
+          [env: BKT_REPO=/home/ben/cdn/git/theFuture/BenOS-tools/kernel/src/android_kernel_xelex_mt6789]
+          [default: .]
+
+      --base <BASE>
+          Base revision: the commit the work starts on (the list's centre, the stack's foot)
+          
+          [env: BKT_BASE=Zinwa_Q25_kernel_mt6789]
+          [default: HEAD]
+
+      --upstream <UPSTREAM>
+          Upstream tip; `base..upstream` holds the candidates and fixes on offer
+          
+          [env: BKT_UPSTREAM=]
+          [default: android12-5.10]
+
+      --results <RESULTS>
+          Results file to join. When omitted it is resolved as `report` resolves it; with no run at all, every upstream commit shows as not swept
+
+      --run-dir <RUN_DIR>
+          Run directory whose results are joined. Overrides --name
+
+      --name <NAME>
+          Run name under <git-common-dir>/benos-kernel-tool/runs/
+
+      --patch-dir <PATCH_DIR>
+          Parent directory for exported patch series; each export gets a timestamped directory here
+          
+          [env: BKT_PATCH_DIR=]
+          [default: toboggan-patches]
+
+      --vulns-dir <VULNS_DIR>
+          Local kernel.org vulns checkout: CVE identifiers for the commits involved
+          
+          [env: BKT_VULNS_DIR=/home/ben/cdn/git/theFuture/BenOS-tools/kernel/.untracked/tool-test/vulns]
+
+      --compiled-set <COMPILED_SET>
+          Compiled-set file: commits touching none of its paths are treated as not compiled
+          
+          [env: BKT_COMPILED=/home/ben/cdn/git/theFuture/BenOS-tools/kernel/.compiled.txt]
+
+      --build-cmd <BUILD_CMD>
+          Build command, run via `sh -c` with the BKT_* build variables exported (see docs/configuration.md). Runs in the work tree unless --build-dir is given
+          
+          [env: BKT_BUILD_CMD=kbuild run-test]
+
+      --build-dir <BUILD_DIR>
+          Working directory for the build command (for a wrapper that resolves its toolchain relative to where it runs); the work tree is still passed as BKT_WORKTREE. Default: the work tree
+          
+          [env: BKT_BUILD_DIR=/home/ben/cdn/git/theFuture/BenOS-tools/kernel]
+
+      --chain
+          Start on the integrated chain's tip (`toboggan/integrated`, moved by `K`) when it is ahead of --base. Without this flag the browser starts on --base itself: integrate replays every pending side branch onto it, so the chain is no longer needed to build on earlier work
+
+  -d, --daemon
+          Start only the background secure worker (see `secure`), detached, and exit. The browser attaches to a running worker when it opens
+
+      --bg-cores <BG_CORES>
+          Cores the background secure worker's builds may use (pinned with taskset, run at nice 19, exported as BKT_JOBS). Unset or 0: the browser starts no worker of its own
+          
+          [env: BKT_BG_CORES=20]
+
+      --start-filter <START_FILTER>
+          View the list opens with: `compiled` hides rows that touch no compiled file (as `R`) once a compiled set is loaded; `all` shows every row
+          
+          [env: BKT_START_FILTER=]
+          [default: compiled]
+          [possible values: compiled, all]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Environment (also read from the settings file; a flag outranks its variable; empty = unset):
+  BKT_CONFIG         settings file to read (default ~/.config/toboggan/config.env); none: no file
+  BKT_REPO           kernel repository (--repo; default .)
+  BKT_BASE           base revision (--base; default HEAD)
+  BKT_UPSTREAM       upstream tip (--upstream; default android12-5.10)
+  BKT_UPSTREAM_URL   web link for an upstream commit in merge messages; {sha} is replaced
+  BKT_BUILD_CMD      build command (--build-cmd)
+  BKT_BUILD_DIR      directory the build command runs in (--build-dir; default the work tree)
+  BKT_VULNS_DIR      kernel.org vulns checkout (--vulns-dir)
+  BKT_COMPILED       compiled-set file (--compiled-set)
+  BKT_PREFIX         path prefixes treated as irrelevant, comma-separated (--ignore-paths)
+  BKT_PATCH_DIR      parent of exported patch series (--patch-dir; default toboggan-patches)
+  BKT_CORES          cores for work you start (default all)
+  BKT_BG_CORES       cores for the background secure worker (--bg-cores; default all)
+  BKT_DISK_MIN       free disk space (e.g. 20G) at or below which the worker waits (--disk-min)
+  BKT_NO_FIRST_SCAN  worker skips its first scan (--no-first-scan)
+  BKT_VULNS_PULL     seconds between vulns pulls while the worker idles; 0 never (--vulns-pull)
+  BKT_START_FILTER   list view the browser opens with: compiled or all (--start-filter)
+  BKT_DETACH         how the worker detaches: auto, systemd or plain
+  BKT_BATCH          commits per integrate batch (default 25)
+  BKT_CANDIDATES     apply-checked build candidates the worker keeps per base (default 50)
+  BKT_FAIL_STREAK    background builds failing in a row before the worker stops building (default 5)
+  BKT_EVENTS         JSON event stream: - (stdout), fd:N or a path
+
+Exported to the build command:
+  BKT_WORKTREE       the work tree to build
+  BKT_BASE           resolved base sha
+  BKT_CANDIDATE      candidate sha (a stack's head for integrate, squish, secure)
+  BKT_RUNDIR         run directory, for out-of-tree output
+  BKT_JOBS           cores for this build (BKT_CORES, or BKT_BG_CORES in the worker)
+
+Full reference: docs/configuration.md
+```
+### Documentation that needs to be updated:
+(may not still be accurate)
 ```
 benos-kt run --repo <kernel> --base <target-tip> \
     ( --range <ack-tip | A..B> | --candidates <file> | --stdin ) \
@@ -82,6 +217,12 @@ nothing to the build.
 
 In one observed 8-candidate sweep, five of seven conflicts touched only `android/abi_gki_*`; the filter
 reduces the hand-merge pile to the two genuine source conflicts.
+
+## Status (out of date, needs to be updated)
+
+Phase 1 of the build order (apply → build → classify) is implemented. Candidate
+generation/ranking (CVE join, relevance) and the TUI front-end (gitomic's commit browser, reused) are
+not yet built.
 
 ## Stopping a run
 
