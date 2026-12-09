@@ -1,4 +1,13 @@
-![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/toboreport.jpg?raw=true)
+
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/screenshots/Screenshot_20261208_210934.png)
+
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/screenshots/Screenshot_20261208_211025.png)
+
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/screenshots/Screenshot_20261208_211412.png)
+
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/screenshots/Screenshot_20261208_212118.png)
+
+![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/screenshots/Screenshot_20261208_213034.png)
 
 ![terminal ui of toboggan Linux Kernel management tool](https://github.com/benjamindaines/toboggan/blob/main/tobo_.jpg?raw=true)
 
