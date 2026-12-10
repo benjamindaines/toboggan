@@ -27,6 +27,10 @@ Zero systemd dependency. OpenRC and Systemd service / unit files included. Or st
 
 Repeat after me, everything is a file and anything else is an abomination. 
 
+Couldn't possibly be easier to install. Download install.sh from the releases page, run it, answer a few questions and that's it (rust toolchain required... but you should be able to handle installing cargo if you're building a kernel). 
+
+run toboggan self-update to check and update at any time. that's it. really. 
+
 ## Classification
 
 | status           | meaning                                                            |
