@@ -23,7 +23,9 @@ Trivially triage and apply hundreds of commits in a single day.
 
 Fully scriptable and hookable. It is possible to completely automate the process or even to build a whole new or custom UI of any kind; the background daemon connects via socket or ooga-booga it with bash commands and json outputs. 
 
-Zero systemd dependency. OpenRC and Systemd service / unit files included. Or, hell, start it with cron for all it cares. 
+Zero systemd dependency. OpenRC and Systemd service / unit files included. Or start it with cron for all it cares. 
+
+Repeat after me, everything is a file and anything else is an abomination. 
 
 ## Classification
 
