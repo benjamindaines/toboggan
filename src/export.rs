@@ -151,7 +151,7 @@ pub fn run(cfg: &Config) -> Result<Export> {
             }
         }
     }
-    let mut order = git::order_newest_first(repo, &reverts)?;
+    let mut order = order_reverts(repo, &base, &reverts)?;
     order.extend(git::order_oldest_first(repo, &base, &picks)?);
 
     std::fs::create_dir_all(&cfg.out_dir)
@@ -280,6 +280,34 @@ pub fn base_verdicts(
         }
     }
     out
+}
+
+/// `reverts` in the order to revert them on `base`: newest first by ancestry, so a commit built
+/// on another is reverted before it. An upstream commit the tree carries under another sha is
+/// ordered in the place of that copy (`survey::tree_copy`), so the tree commits built on the copy
+/// (a follow-up fix still using what it added) are reverted before it. A copy given itself is
+/// ordered as itself. Used by every flow that stacks reverts (export, the secure worker).
+pub fn order_reverts(repo: &Path, base: &str, reverts: &[String]) -> Result<Vec<String>> {
+    let stand_in: std::collections::HashMap<String, String> = reverts
+        .iter()
+        .filter(|sha| !git::is_ancestor(repo, sha, base).unwrap_or(true))
+        .filter_map(|sha| crate::survey::tree_copy(repo, base, sha).map(|copy| (copy, sha.clone())))
+        .filter(|(copy, _)| !reverts.contains(copy))
+        .collect();
+    let proxies: Vec<String> = reverts
+        .iter()
+        .map(|sha| {
+            stand_in
+                .iter()
+                .find(|(_, s)| *s == sha)
+                .map(|(copy, _)| copy.clone())
+                .unwrap_or_else(|| sha.clone())
+        })
+        .collect();
+    Ok(git::order_newest_first(repo, &proxies)?
+        .into_iter()
+        .map(|p| stand_in.get(&p).cloned().unwrap_or(p))
+        .collect())
 }
 
 /// The message of a commit toboggan carries onto a stack, used by every path that creates one

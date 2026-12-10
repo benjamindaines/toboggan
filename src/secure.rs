@@ -234,14 +234,20 @@ pub fn select(cat: &Catalog) -> Vec<Item> {
 }
 
 /// Order `items` into batches of `chunk`: below and above the mark alternately, oldest first in
-/// each band (by their position in `order`, newest first), then the reverts.
+/// each band (by their position in `order`, newest first), then the reverts in the order `order`
+/// gives them (the order to revert them in, see `export::order_reverts`).
 pub fn schedule(items: &[Item], order: &[String], chunk: usize) -> Vec<Vec<Item>> {
     let chunk = chunk.max(1);
     let pos = |sha: &str| order.iter().position(|s| s == sha).unwrap_or(usize::MAX);
     let band = |b: Band| {
         let mut v: Vec<Item> = items.iter().filter(|i| i.band == b).cloned().collect();
-        // Oldest first: the largest position in a newest-first list comes first.
-        v.sort_by_key(|i| std::cmp::Reverse(pos(&i.sha)));
+        if b == Band::Tree {
+            // Reverts newest first: a commit is reverted before the one it was built on.
+            v.sort_by_key(|i| pos(&i.sha));
+        } else {
+            // Oldest first: the largest position in a newest-first list comes first.
+            v.sort_by_key(|i| std::cmp::Reverse(pos(&i.sha)));
+        }
         v.chunks(chunk).map(<[Item]>::to_vec).collect::<Vec<_>>()
     };
     let below = band(Band::Below);
@@ -807,10 +813,15 @@ fn run_base(cfg: &Config, base: &str, scan: bool) -> Result<End> {
     }
     let items = select(&cat);
     explain_selection(&cat, &items);
-    let order: Vec<String> = cat.rows[..cat.base_index]
+    // The reverts in the order to revert them (`export::order_reverts`: newest first, a commit
+    // built on another before it), then the upstream rows newest first for the picks.
+    let tree: Vec<String> = items
         .iter()
-        .map(|r| r.sha.clone())
+        .filter(|i| i.band == Band::Tree)
+        .map(|i| i.sha.clone())
         .collect();
+    let mut order = crate::export::order_reverts(repo, &base, &tree).unwrap_or(tree);
+    order.extend(cat.rows[..cat.base_index].iter().map(|r| r.sha.clone()));
     let fresh = || Progress {
         base: base.clone(),
         tip: base.clone(),
@@ -1044,15 +1055,27 @@ fn build(cfg: &Config, wt: &Worktree, base: &str, label: &str) -> Result<(BuildO
     Ok((outcome, log))
 }
 
-/// `cmd` at the lowest priority, and on the first `cores` cores when given and `taskset` exists;
-/// the build's own `make -j` then runs within them.
+/// `cmd` at the worker's niceness (`config::bg_nice`), and on the first `cores` cores when given
+/// and `taskset` exists; the build's own `make -j` then runs within them.
 pub fn limited(cmd: &str, cores: Option<usize>) -> String {
+    let nice = if have("nice") { config::bg_nice() } else { 0 };
+    let pin = cores.filter(|_| have("taskset"));
+    wrap(cmd, pin, nice)
+}
+
+/// The shell line that runs `cmd` at niceness `nice` (no `nice` prefix at 0, the inherited
+/// class) and pinned to cores `0..n` for `Some(n)`, `n > 0`.
+fn wrap(cmd: &str, cores: Option<usize>, nice: i32) -> String {
     let quoted = format!("'{}'", cmd.replace('\'', r"'\''"));
     let pin = match cores {
-        Some(n) if n > 0 && have("taskset") => format!("taskset -c 0-{} ", n - 1),
+        Some(n) if n > 0 => format!("taskset -c 0-{} ", n - 1),
         _ => String::new(),
     };
-    let nice = if have("nice") { "nice -n 19 " } else { "" };
+    let nice = if nice != 0 {
+        format!("nice -n {nice} ")
+    } else {
+        String::new()
+    };
     format!("exec {nice}{pin}sh -c {quoted}")
 }
 
@@ -1259,19 +1282,37 @@ pub fn spawn_detached(
     repo: &Path,
     args: &[String],
 ) -> Result<(std::process::Child, Option<String>)> {
-    use std::os::unix::process::CommandExt;
     let dir = dir(repo)?;
     std::fs::create_dir_all(&dir)?;
-    let log_path = dir.join("worker.log");
+    let mut all = vec!["secure".to_string()];
+    all.extend(args.iter().cloned());
+    spawn_detached_as(exe, &all, &dir.join("worker.log"), &unit_name(repo), &[])
+        .context("starting the secure worker")
+}
+
+/// Start `exe args` detached from the terminal as `spawn_detached` does, with its output appended
+/// to `log_path`, `env` set on top of the caller's environment, and `unit` as the systemd unit name
+/// when systemd starts it. Returns the launcher (`systemd-run`, which exits once the unit is up)
+/// or the process itself, and the unit name when systemd started it.
+pub fn spawn_detached_as(
+    exe: &Path,
+    args: &[String],
+    log_path: &Path,
+    unit: &str,
+    env: &[(&str, String)],
+) -> Result<(std::process::Child, Option<String>)> {
+    use std::os::unix::process::CommandExt;
     if launcher() == Launcher::Systemd {
         let mut cmd = std::process::Command::new("systemd-run");
-        let unit = unit_name(repo);
         cmd.args(["--user", "--collect", "--quiet", "--same-dir"])
             .arg(format!("--unit={unit}"));
         for (k, v) in std::env::vars() {
-            if !v.contains('\n') {
+            if !v.contains('\n') && !env.iter().any(|(e, _)| *e == k) {
                 cmd.arg("-E").arg(format!("{k}={v}"));
             }
+        }
+        for (k, v) in env {
+            cmd.arg("-E").arg(format!("{k}={v}"));
         }
         cmd.args([
             "--",
@@ -1280,25 +1321,23 @@ pub fn spawn_detached(
             "log=$1; shift; exec \"$@\" >>\"$log\" 2>&1",
             "sh",
         ])
-        .arg(&log_path)
+        .arg(log_path)
         .arg(exe)
-        .arg("secure")
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-        let child = cmd
-            .spawn()
-            .context("starting the secure worker with systemd-run")?;
-        return Ok((child, Some(unit)));
+        let child = cmd.spawn().context("starting with systemd-run")?;
+        return Ok((child, Some(unit.to_string())));
     }
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)?;
+        .open(log_path)
+        .with_context(|| format!("opening {}", log_path.display()))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("secure")
-        .args(args)
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -1308,7 +1347,7 @@ pub fn spawn_detached(
             Ok(())
         });
     }
-    let child = cmd.spawn().context("starting the secure worker")?;
+    let child = cmd.spawn()?;
     Ok((child, None))
 }
 
@@ -1345,5 +1384,29 @@ mod streak_tests {
         assert_eq!(p(&[Conflict, Present, Breaks]).fail_streak(), 2);
         assert_eq!(p(&[Breaks, Secured, Conflict]).fail_streak(), 1);
         assert_eq!(p(&[Breaks, Secured]).fail_streak(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap;
+
+    #[test]
+    fn niceness_zero_adds_no_prefix() {
+        assert_eq!(wrap("make", None, 0), "exec sh -c 'make'");
+    }
+
+    #[test]
+    fn niceness_and_pinning_compose() {
+        assert_eq!(
+            wrap("./build.sh run-test", Some(4), 19),
+            "exec nice -n 19 taskset -c 0-3 sh -c './build.sh run-test'"
+        );
+        assert_eq!(wrap("make", Some(0), 5), "exec nice -n 5 sh -c 'make'");
+    }
+
+    #[test]
+    fn single_quotes_survive() {
+        assert_eq!(wrap("echo 'a'", None, 0), r"exec sh -c 'echo '\''a'\'''");
     }
 }

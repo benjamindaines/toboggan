@@ -12,8 +12,9 @@
 //   refs under `refs/toboggan/`. Refs in that namespace may be moved anywhere (they are the tool's
 //   scratch output) and deleted. Any other branch may only be created, or fast-forwarded, never moved
 //   backwards or sideways and never deleted.
-// - The only change to the checked-out branch is `merge_into_head`, which refuses a detached HEAD,
-//   an operation in progress and uncommitted tracked changes, and aborts a merge that conflicts.
+// - The only change to the checked-out branch is `merge_into_head`, which refuses a detached HEAD
+//   and an operation in progress, computes the merge from commits alone, carries uncommitted
+//   edits across, and changes nothing when the merge conflicts.
 // - Commits the tool creates keep the original author and author date (see `git::stack_commit`);
 //   the merge commit carries the identity of whoever ran it.
 //
@@ -41,6 +42,30 @@ pub mod ns {
     /// Private refs (not branches), such as the secure stacks kept per base.
     pub const PRIVATE_PREFIX: &str = "refs/toboggan/";
 
+    /// The branch a plain squish (`B`) writes and moves on every run: everything integrate has
+    /// combined, for building and booting outside the tool (docs/verbs.md S8).
+    pub const PREVIEW: &str = "toboggan/squish-preview";
+    /// Leaf prefix of squish results: integrate results (`toboggan/squish-<stamp>`) and the preview.
+    pub const RESULT_LEAF: &str = "squish-";
+
+    /// Whether the short branch name is a batch: a `toboggan/*` branch written by exporting marks,
+    /// neither a squish result, the preview, nor the integrated chain (docs/verbs.md, Terms).
+    pub fn is_batch(short: &str) -> bool {
+        short
+            .strip_prefix(BRANCH_PREFIX)
+            .is_some_and(|leaf| !leaf.starts_with(RESULT_LEAF))
+            && short != CHAIN
+    }
+
+    /// Whether the short branch name is an integrate (or merge) result: `toboggan/squish-<stamp>`,
+    /// not the preview.
+    pub fn is_result(short: &str) -> bool {
+        short
+            .strip_prefix(BRANCH_PREFIX)
+            .is_some_and(|leaf| leaf.starts_with(RESULT_LEAF))
+            && short != PREVIEW
+    }
+
     /// The tool branch named `toboggan/<leaf>`.
     pub fn branch(leaf: &str) -> String {
         format!("{BRANCH_PREFIX}{leaf}")
@@ -50,6 +75,11 @@ pub mod ns {
     pub fn attic(branch: &str, stamp: &str) -> String {
         let leaf = branch.strip_prefix(BRANCH_PREFIX).unwrap_or(branch);
         format!("{PRIVATE_PREFIX}attic/{leaf}-{stamp}")
+    }
+
+    /// The ref in the reference cache holding the fetched branch of reference tree `name`.
+    pub fn reference(name: &str) -> String {
+        format!("{PRIVATE_PREFIX}ref/{name}")
     }
 
     /// The private ref keeping the secure stack built on `base`.
@@ -145,6 +175,35 @@ fn swap(repo: &Path, full: &str, new: &str, old: Option<&str>, why: &str) -> Res
     }
 }
 
+/// Recreate the checked-out branch when it is a tool branch that no longer exists (deleted while
+/// checked out, as a retired squish layer once was). Its tip comes from the newest attic copy, or
+/// failing that from the last HEAD reflog entry, which is the commit the work tree was on. The
+/// branch must still be absent when written. Returns `(branch, sha)` when restored; `None` when
+/// HEAD resolves, is detached, or names a branch outside `toboggan/` (an orphan checkout is left
+/// alone).
+pub fn restore_head(repo: &Path) -> Result<Option<(String, String)>> {
+    let Some(full) = git::head_ref(repo)? else {
+        return Ok(None);
+    };
+    if !ns::is_tool_ref(&full) || git::ref_value(repo, &full)?.is_some() {
+        return Ok(None);
+    }
+    let short = full
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&full)
+        .to_string();
+    let tip = git::newest_attic(repo, &short)
+        .and_then(|r| git::ref_value(repo, &r).ok().flatten())
+        .or_else(|| git::last_head_reflog(repo));
+    let Some(tip) = tip else {
+        return Ok(None);
+    };
+    match swap(repo, &full, &tip, None, "restore checked-out branch")? {
+        Outcome::Applied { .. } | Outcome::NothingToDo => Ok(Some((short, tip))),
+        Outcome::Refused { .. } => Ok(None),
+    }
+}
+
 /// Create branch `name` at `sha`. Refused when the branch already exists.
 pub fn create_branch(repo: &Path, name: &str, sha: &str, why: &str) -> Result<Outcome> {
     let full = ns::full(name);
@@ -208,6 +267,14 @@ pub fn retire_branch(repo: &Path, name: &str, stamp: &str) -> Result<Outcome> {
     let Some(tip) = git::ref_value(repo, &full)? else {
         return Ok(Outcome::NothingToDo);
     };
+    // The integrated chain is long-lived: `K` advances it and the secure worker follows it, so it
+    // is never retired, even when a squish result carries everything on it.
+    if full == ns::full(ns::CHAIN) {
+        return Ok(refused(format!("{name} is the integrated chain"), None));
+    }
+    if let Some(r) = refuse_checked_out(repo, &full)? {
+        return Ok(r);
+    }
     let kept = swap(repo, &ns::attic(name, stamp), &tip, None, "retire (kept)")?;
     if matches!(kept, Outcome::Refused { .. }) {
         return Ok(kept);
@@ -215,10 +282,26 @@ pub fn retire_branch(repo: &Path, name: &str, stamp: &str) -> Result<Outcome> {
     delete_tool_ref(repo, &full, &tip)
 }
 
+/// A refusal when the branch `full` is checked out in any work tree, `None` otherwise. update-ref
+/// deletes a checked-out branch without complaint and leaves that work tree's HEAD on a branch
+/// that no longer exists (unborn), so every deletion of a tool branch passes through this check.
+fn refuse_checked_out(repo: &Path, full: &str) -> Result<Option<Outcome>> {
+    if git::checked_out_branches(repo)?.iter().any(|b| b == full) {
+        return Ok(Some(refused(
+            format!("{full} is checked out"),
+            Some("check out another branch first"),
+        )));
+    }
+    Ok(None)
+}
+
 /// Delete the tool ref `full`, provided it still holds `expected`.
 pub fn delete_tool_ref(repo: &Path, full: &str, expected: &str) -> Result<Outcome> {
     if !ns::is_tool_ref(full) {
         return Ok(refused(format!("{full} is not a toboggan ref"), None));
+    }
+    if let Some(r) = refuse_checked_out(repo, full)? {
+        return Ok(r);
     }
     if git::delete_ref_cas(repo, full, expected)? {
         Ok(Outcome::Applied {
@@ -230,11 +313,13 @@ pub fn delete_tool_ref(repo: &Path, full: &str, expected: &str) -> Result<Outcom
     }
 }
 
-/// Why the checked-out branch cannot take a merge now, if it cannot.
+/// Why the checked-out branch cannot take a merge now, if it cannot. Uncommitted edits are not a
+/// reason: the merge is made without the work tree and the edits are carried over
+/// (`merge_into_head`).
 pub fn merge_blocker(repo: &Path) -> Result<Option<String>> {
     if git::head_ref(repo)?.is_none() {
         return Ok(Some(
-            "HEAD is detached; check out the branch to merge into first".into(),
+            "no branch is checked out (detached HEAD); check out the branch to merge into".into(),
         ));
     }
     let git_dir =
@@ -252,56 +337,187 @@ pub fn merge_blocker(repo: &Path) -> Result<Option<String>> {
             )));
         }
     }
-    let dirty: Vec<String> =
-        git::git_out(repo, &["status", "--porcelain", "--untracked-files=no"])?
-            .lines()
-            .map(|l| l.get(3..).unwrap_or(l).to_string())
-            .collect();
-    if !dirty.is_empty() {
-        let shown: Vec<&str> = dirty.iter().take(5).map(String::as_str).collect();
-        return Ok(Some(format!(
-            "uncommitted changes to tracked files ({}{}); commit or stash them first",
-            shown.join(", "),
-            if dirty.len() > 5 { ", ..." } else { "" }
-        )));
-    }
     Ok(None)
 }
 
-/// Merge `branch` into the checked-out branch as a real merge commit (`--no-ff`) carrying
-/// `message`. The merge commit's author and committer are whoever runs it; the merged commits keep
-/// their own. A conflicting merge is aborted, leaving branch and tree as they were. Returns the
-/// merge commit.
-pub fn merge_into_head(repo: &Path, branch: &str, message: &str) -> Result<String> {
+/// What happened to uncommitted edits in the checked-out work tree during a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edits {
+    /// There were none.
+    None,
+    /// They are still in the work tree, on top of the merge.
+    Kept(usize),
+    /// They clash with the merged commits and were set aside as the stash entry named here; the
+    /// work tree holds the merge as committed.
+    SetAside { stash: String, paths: Vec<String> },
+}
+
+/// A merge made by `merge_into_head`.
+#[derive(Debug, Clone)]
+pub struct HeadMerge {
+    /// The merge commit, now the checked-out branch's tip.
+    pub head: String,
+    pub edits: Edits,
+}
+
+/// Merge `branch` into the checked-out branch as a real merge commit carrying `message`. The
+/// merge commit's author and committer are whoever runs it; the merged commits keep their own.
+///
+/// The merge is computed from commits alone (`git merge-tree`, `git commit-tree`), so the state of
+/// the work tree has no bearing on its result. The checkout is then moved onto it as `git
+/// checkout` would move it, keeping uncommitted edits; edits to files the merge also changes are
+/// stashed, moved across and re-applied, and left in the stash only when they do not apply on top
+/// of the merge. The branch moves by compare-and-swap; on a conflict nothing changes at all.
+pub fn merge_into_head(repo: &Path, branch: &str, message: &str) -> Result<HeadMerge> {
     if let Some(why) = merge_blocker(repo)? {
         bail!("not merging {branch}: {why}");
     }
-    let out = git::run(
-        repo,
-        &["merge", "--no-ff", "--no-edit", "-m", message, branch],
-    )?;
-    if !out.status.success() {
-        let conflicted = git::git_out(repo, &["diff", "--name-only", "--diff-filter=U"])
-            .map(|o| o.trim().replace('\n', ", "))
-            .unwrap_or_default();
-        let _ = git::run(repo, &["merge", "--abort"]);
-        bail!(
-            "merging {branch} failed and was aborted ({}){}",
-            String::from_utf8_lossy(&out.stderr).trim(),
-            if conflicted.is_empty() {
-                String::new()
-            } else {
-                format!("; conflicting paths: {conflicted}")
-            }
-        );
+    let Some(into) = git::head_ref(repo)? else {
+        bail!("not merging {branch}: no branch is checked out");
+    };
+    let short = into
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&into)
+        .to_string();
+    let old = git::head(repo)?;
+    let tip = git::resolve(repo, branch)?;
+    let tree = match git::merge_tree(repo, &old, &tip)? {
+        Ok(t) => t,
+        Err(paths) => bail!(
+            "{branch} and {short} change the same lines in {}; nothing was merged",
+            paths.join(", ")
+        ),
+    };
+    let new = git::commit_tree(repo, &tree, &[&old, &tip], message)?;
+    let edited = git::edited_paths(repo)?;
+    let mut edits = if edited.is_empty() {
+        Edits::None
+    } else {
+        Edits::Kept(edited.len())
+    };
+    let mut stashed = None;
+    if let Err(why) = git::move_checkout(repo, &old, &new)? {
+        if edited.is_empty() {
+            bail!("not merging {branch}: files in the way of the merge ({why})");
+        }
+        let label = format!("toboggan: uncommitted edits before merging {branch}");
+        if !git::stash_push(repo, &label)? {
+            bail!("not merging {branch}: {why}");
+        }
+        if let Err(why) = git::move_checkout(repo, &old, &new)? {
+            git::stash_restore(repo, &old)?;
+            bail!("not merging {branch}: untracked files in the way of the merge ({why})");
+        }
+        stashed = Some(label);
     }
-    git::head(repo)
+    if !git::update_ref_cas(
+        repo,
+        &into,
+        &new,
+        Some(&old),
+        &format!("toboggan: merge {branch}"),
+    )? {
+        // The branch moved underneath; put the checkout back where it was.
+        let _ = git::move_checkout(repo, &new, &old);
+        if stashed.is_some() {
+            git::stash_restore(repo, &old)?;
+        }
+        bail!("{short} moved while merging {branch}; nothing was merged");
+    }
+    git::set_orig_head(repo, &old)?;
+    if let Some(stash) = stashed {
+        if !git::stash_restore(repo, &new)? {
+            edits = Edits::SetAside {
+                stash,
+                paths: edited,
+            };
+        }
+    }
+    Ok(HeadMerge { head: new, edits })
 }
 
 /// Drop git's records of linked work trees whose directories are gone (`git worktree prune`).
 pub fn prune_worktrees(repo: &Path) -> Result<()> {
     git::git_out(repo, &["worktree", "prune"])?;
     Ok(())
+}
+
+/// The reference cache: a bare repository in `<git-common-dir>/benos-kernel-tool/references.git`
+/// that borrows the kernel repository's objects (`objects/info/alternates`), so fetching a related
+/// tree transfers only what the kernel lacks and the kernel repository itself is never fetched
+/// into. Created on first use.
+pub fn reference_cache(repo: &Path) -> Result<std::path::PathBuf> {
+    let common = git::common_dir(repo)?;
+    let cache = common.join("benos-kernel-tool").join("references.git");
+    if !cache.join("HEAD").exists() {
+        std::fs::create_dir_all(&cache)?;
+        git::git_out(&cache, &["init", "-q", "--bare"])?;
+        let objects = common.join("objects").canonicalize()?;
+        std::fs::write(
+            cache.join("objects").join("info").join("alternates"),
+            format!("{}\n", objects.display()),
+        )?;
+    }
+    Ok(cache)
+}
+
+/// Fetch `branch` of `url` into the reference cache as `ns::reference(name)`, replacing what was
+/// there (the ref is the tool's own). Errors carry git's last line of output.
+///
+/// The fetch is partial (`--filter=blob:none`): commits and trees arrive, file contents do not.
+/// The tree's remote is recorded in the cache as a promisor (`toboggan-<name>`), so a lookup that
+/// reads a diff fetches only the blobs of the files that commit touches, on demand. A server that
+/// refuses filters gets a full fetch, and the remote is no longer marked as a promisor. Objects the
+/// kernel repository already holds are never transferred, since the cache borrows them.
+pub fn fetch_reference(
+    repo: &Path,
+    name: &str,
+    url: &str,
+    branch: &str,
+) -> std::result::Result<String, String> {
+    let cache = reference_cache(repo).map_err(|e| e.to_string())?;
+    let remote = format!("toboggan-{name}");
+    let set = |key: &str, value: &str| {
+        git::git_out(
+            &cache,
+            &["config", &format!("remote.{remote}.{key}"), value],
+        )
+        .map_err(|e| e.to_string())
+    };
+    set("url", url)?;
+    set("promisor", "true")?;
+    set("partialclonefilter", "blob:none")?;
+    let spec = format!("+{branch}:{}", ns::reference(name));
+    let fetch = |extra: &[&str]| {
+        git::cmd(&cache)
+            .args(["fetch", "--no-tags", "--quiet"])
+            .args(extra)
+            .args([remote.as_str(), spec.as_str()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let mut out = fetch(&["--filter=blob:none"])?;
+    if !out.status.success() {
+        // Retried whole: the server may not serve filters.
+        out = fetch(&[])?;
+        if out.status.success() {
+            for key in ["promisor", "partialclonefilter"] {
+                let _ = git::git_out(
+                    &cache,
+                    &["config", "--unset", &format!("remote.{remote}.{key}")],
+                );
+            }
+        }
+    }
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("git fetch failed")
+            .to_string());
+    }
+    git::resolve(&cache, &ns::reference(name)).map_err(|e| e.to_string())
 }
 
 /// Fast-forward a side checkout the tool reads but does not own (the vulns repository). The kernel

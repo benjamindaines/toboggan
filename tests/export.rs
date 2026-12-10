@@ -288,3 +288,53 @@ fn branch_holds_the_stack_and_integrate_builds_it() {
     );
     assert!(text.contains("3 commit(s) apply and build"), "{text}");
 }
+
+/// An upstream commit the base carries as a cherry-picked copy, with a later tree commit built on
+/// that copy: reverting both takes the later one out first, in the copy's place in the history,
+/// whatever order they were given in.
+#[test]
+fn a_revert_of_a_carried_upstream_commit_waits_for_the_tree_commits_built_on_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init(&repo);
+    let start = commit(&repo, "f.c", "one\n", "start");
+    let up = commit(&repo, "f.c", "one\ntwo\n", "f: add two");
+    git(&repo, &["branch", "upstream"]);
+    git(&repo, &["reset", "-q", "--hard", &start]);
+    commit(
+        &repo,
+        "f.c",
+        "one\ntwo\n",
+        &format!("f: add two\n\n(cherry picked from commit {up})"),
+    );
+    let later = commit(
+        &repo,
+        "f.c",
+        "one\ntwo\nthree uses two\n",
+        "f: build on two",
+    );
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let cfg = Config {
+        repo: repo.clone(),
+        base,
+        items: vec![
+            item(&up, Direction::Revert),
+            item(&later, Direction::Revert),
+        ],
+        out_dir: tmp.path().join("out"),
+        independent: false,
+        cves: None,
+        branch: None,
+    };
+    let e = export::run(&cfg).unwrap();
+    let order: Vec<&str> = e.steps.iter().map(|s| s.item.sha.as_str()).collect();
+    assert_eq!(order, [later.as_str(), up.as_str()]);
+    assert!(
+        e.steps
+            .iter()
+            .all(|s| matches!(s.outcome, Outcome::Written(_))),
+        "{:?}",
+        e.steps.iter().map(|s| &s.outcome).collect::<Vec<_>>()
+    );
+}

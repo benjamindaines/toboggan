@@ -17,9 +17,17 @@ pub struct Commit {
 /// A `git -C <repo>` command, for callers that need pipes or a non-default stdio arrangement
 /// (streaming `rev-list` into `diff-tree`, for instance). This is the only place outside this file
 /// and `gate.rs` that a git process is built; `ci/git-gate-check.sh` enforces it.
+///
+/// Automatic maintenance is off for every command built here (`maintenance.auto=false`). A
+/// commit, merge or fetch starts `git maintenance run --auto`, detached since Git 2.47, and since
+/// Git 2.54 its default strategy (geometric) includes `rerere gc` whenever the rr-cache has an
+/// entry. That background `rerere gc` holds the work tree's `MERGE_RR.lock` while the tool's next
+/// command needs it (the `commit --amend` that follows every pick's `commit -C`), and that command
+/// fails with "Unable to create .../MERGE_RR.lock: File exists". Maintenance of the repository is
+/// left to the user's own git commands and schedule.
 pub fn cmd(repo: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo);
+    c.arg("-C").arg(repo).args(["-c", "maintenance.auto=false"]);
     c
 }
 
@@ -60,12 +68,116 @@ fn git_status(repo: &Path, args: &[&str]) -> Result<std::process::ExitStatus> {
 }
 
 /// Resolve a revision to its full 40-character object id. Fails if the revision does not name a commit.
+/// Every commit lookup in the tool passes through here (`head`, catalog, integrate, squish, sweep,
+/// secure), so a revision relative to an unborn HEAD fails with one explanatory message everywhere.
 pub fn resolve(repo: &Path, rev: &str) -> Result<String> {
-    let s = git_out(
+    match git_out(
         repo,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
-    )?;
-    Ok(s.trim().to_string())
+    ) {
+        Ok(s) => Ok(s.trim().to_string()),
+        Err(e) if rev.starts_with("HEAD") || rev.starts_with('@') => {
+            // A tool branch deleted while checked out is recreated where it was, and the lookup
+            // runs again; anything else is explained, not repaired.
+            if crate::gate::restore_head(repo).ok().flatten().is_some() {
+                return git_out(
+                    repo,
+                    &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+                )
+                .map(|s| s.trim().to_string());
+            }
+            match unborn_head(repo) {
+                Some(why) => Err(e.context(why)),
+                None => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The newest `refs/toboggan/attic/<leaf>-*` ref kept for branch `short` (`toboggan/<leaf>`).
+pub fn newest_attic(repo: &Path, short: &str) -> Option<String> {
+    let leaf = short.strip_prefix("toboggan/").unwrap_or(short);
+    git_out(
+        repo,
+        &[
+            "for-each-ref",
+            "--sort=-refname",
+            "--format=%(refname)",
+            &format!("refs/toboggan/attic/{leaf}-*"),
+        ],
+    )
+    .ok()
+    .and_then(|s| s.lines().next().map(str::to_string))
+}
+
+/// The commit HEAD last stood on according to its reflog, if the reflog has one. Survives the
+/// deletion of the checked-out branch, unlike `HEAD@{0}`, which needs HEAD to resolve.
+pub fn last_head_reflog(repo: &Path) -> Option<String> {
+    let p = git_out(repo, &["rev-parse", "--git-path", "logs/HEAD"]).ok()?;
+    let p = PathBuf::from(p.trim());
+    let p = if p.is_absolute() { p } else { repo.join(p) };
+    let text = std::fs::read(&p).ok()?;
+    // Deleting the checked-out branch appends an entry `<tip> <zero id>`; its old side is the tip.
+    let zero = |s: &&str| s.bytes().all(|b| b == b'0');
+    let sha = String::from_utf8_lossy(&text).lines().rev().find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (old, new) = (f.next()?, f.next()?);
+        [new, old]
+            .into_iter()
+            .find(|s| !zero(s))
+            .map(str::to_string)
+    })?;
+    resolve_plain(repo, &sha)
+}
+
+/// `rev` as a commit id, `None` when it names no commit. No repair is attempted.
+fn resolve_plain(repo: &Path, rev: &str) -> Option<String> {
+    git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// When HEAD names a branch that does not exist (an unborn branch, for instance one deleted while
+/// checked out), a description of that state and of where the branch's last tip is kept under
+/// `refs/toboggan/attic/`, if anywhere; `None` otherwise.
+fn unborn_head(repo: &Path) -> Option<String> {
+    let full = head_ref(repo).ok()??;
+    if ref_value(repo, &full).ok()?.is_some() {
+        return None;
+    }
+    let short = full
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&full)
+        .to_string();
+    let kept = newest_attic(repo, &short);
+    let fix = match kept {
+        Some(r) => {
+            format!("restore it with `git checkout -B {short} {r}`, or check out another branch")
+        }
+        None => "check out an existing branch".to_string(),
+    };
+    Some(format!(
+        "HEAD is on branch {short}, which does not exist (no commit to use as the base); {fix}"
+    ))
+}
+
+/// Full ref names (`refs/heads/…`) of the branches checked out in any work tree of `repo`.
+pub fn checked_out_branches(repo: &Path) -> Result<Vec<String>> {
+    let s = git_out(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(s.lines()
+        .filter_map(|l| l.strip_prefix("branch "))
+        .map(str::to_string)
+        .collect())
 }
 
 /// The common git directory shared by the main work tree and all linked work trees. Run directories
@@ -271,7 +383,10 @@ pub enum ApplyOutcome {
 /// the would-be message is unnecessary because nothing is committed. The index is inspected to tell a
 /// clean application from an already-applied no-op from a textual conflict.
 pub fn cherry_pick(worktree: &Path, rev: &str) -> Result<ApplyOutcome> {
-    let status = git_status(worktree, &["cherry-pick", "--no-commit", rev])?;
+    // With rerere on, a conflict resolved once by hand (`toboggan resolve`) applies here.
+    let mut args: Vec<&str> = RERERE.to_vec();
+    args.extend(["cherry-pick", "--no-commit", rev]);
+    let status = git_status(worktree, &args)?;
     let unmerged = unmerged_files(worktree)?;
     if !unmerged.is_empty() {
         return Ok(ApplyOutcome::Conflict { files: unmerged });
@@ -442,6 +557,15 @@ pub fn ancestors_among(
         .collect())
 }
 
+/// The tree object id of commit `rev`.
+pub fn tree(repo: &Path, rev: &str) -> Result<String> {
+    Ok(
+        git_out(repo, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")])?
+            .trim()
+            .to_string(),
+    )
+}
+
 /// Whether `a` is an ancestor of `b` (`git merge-base --is-ancestor`). Used to order revert targets
 /// oldest-first so the search range spans every target's descendants, and by the gate to tell a
 /// fast-forward from a move that would drop commits.
@@ -483,12 +607,25 @@ pub enum StackStep {
 
 /// Which way a commit is carried onto a stack: applied forward, or its reverse applied. Serialized
 /// as `pick` / `revert` (the secure worker's saved progress stores it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     Pick,
     Revert,
 }
+
+/// Configuration every pick and revert in a tool work tree runs with: rerere records each conflict
+/// and replays a recorded resolution (`rerere.autoUpdate` stages it), and conflict markers carry
+/// the common ancestor (`zdiff3`) for whoever resolves by hand. rerere's cache is in the common
+/// git directory, so a resolution recorded once serves every work tree of the repository.
+pub const RERERE: [&str; 6] = [
+    "-c",
+    "rerere.enabled=true",
+    "-c",
+    "rerere.autoUpdate=true",
+    "-c",
+    "merge.conflictStyle=zdiff3",
+];
 
 /// Apply `rev` (forward or reversed) onto the work tree's HEAD and commit it with `message`, keeping the
 /// original author for a pick. A conflict is backed out, leaving the stack as it was, so the caller can
@@ -499,22 +636,40 @@ pub fn stack_commit(
     direction: Direction,
     message: &str,
 ) -> Result<StackStep> {
+    Ok(stack_commit_with(worktree, rev, direction, message, &[])?.0)
+}
+
+/// `stack_commit` with extra options for the pick or revert (`-X ignore-space-change`, for
+/// instance). The flag is true when rerere replayed a recorded resolution to make it apply.
+pub fn stack_commit_with(
+    worktree: &Path,
+    rev: &str,
+    direction: Direction,
+    message: &str,
+    extra: &[&str],
+) -> Result<(StackStep, bool)> {
     let verb = match direction {
         Direction::Pick => "cherry-pick",
         Direction::Revert => "revert",
     };
-    let _ = git_status(worktree, &[verb, "--no-commit", rev])?;
+    let mut args: Vec<&str> = RERERE.to_vec();
+    args.extend([verb, "--no-commit"]);
+    args.extend_from_slice(extra);
+    args.push(rev);
+    let out = run(worktree, &args)?;
+    let replayed = String::from_utf8_lossy(&out.stderr).contains("using previous resolution")
+        || String::from_utf8_lossy(&out.stdout).contains("using previous resolution");
     let unmerged = unmerged_files(worktree)?;
     if !unmerged.is_empty() {
         let _ = git_status(worktree, &[verb, "--abort"]);
         git_out(worktree, &["reset", "-q", "--hard", "HEAD"])?;
         git_out(worktree, &["clean", "-fdq"])?;
-        return Ok(StackStep::Conflict { files: unmerged });
+        return Ok((StackStep::Conflict { files: unmerged }, false));
     }
     if staged_is_empty(worktree)? {
         let _ = git_status(worktree, &[verb, "--abort"]);
         git_out(worktree, &["reset", "-q", "--hard", "HEAD"])?;
-        return Ok(StackStep::Empty);
+        return Ok((StackStep::Empty, replayed));
     }
     match direction {
         // `-C` carries the original author and date; the message is then replaced (amend keeps the
@@ -531,7 +686,42 @@ pub fn stack_commit(
         }
     }
     let _ = git_status(worktree, &[verb, "--quit"]);
-    Ok(StackStep::Committed)
+    Ok((StackStep::Committed, replayed))
+}
+
+/// Apply `patch` onto the work tree and commit it with the author of `author_of` and `message`
+/// (`git apply --index`, then `commit -C`, then the message replaced). `false`, with the work tree
+/// back at HEAD, when the patch does not apply or changes nothing.
+pub fn stack_commit_patch(
+    worktree: &Path,
+    patch: &[u8],
+    author_of: &str,
+    message: &str,
+) -> Result<bool> {
+    use std::io::Write as _;
+    let mut child = cmd(worktree)
+        .args(["apply", "--index"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawning git apply")?;
+    {
+        let mut stdin = child.stdin.take().context("git apply stdin")?;
+        let _ = stdin.write_all(patch);
+    }
+    let applied = child.wait().context("waiting for git apply")?.success();
+    if !applied || staged_is_empty(worktree)? {
+        git_out(worktree, &["reset", "-q", "--hard", "HEAD"])?;
+        git_out(worktree, &["clean", "-fdq"])?;
+        return Ok(false);
+    }
+    git_out(worktree, &["commit", "-q", "--no-verify", "-C", author_of])?;
+    git_out(
+        worktree,
+        &["commit", "-q", "--no-verify", "--amend", "-m", message],
+    )?;
+    Ok(true)
 }
 
 /// Full commit shas for abbreviated ones, one `git cat-file --batch-check` for all; a short sha
@@ -853,7 +1043,7 @@ pub fn commits_touching(
 }
 
 /// Unmerged (conflicted) paths from `git diff --name-only --diff-filter=U`.
-fn unmerged_files(worktree: &Path) -> Result<Vec<String>> {
+pub fn unmerged_files(worktree: &Path) -> Result<Vec<String>> {
     let out = git_out(worktree, &["diff", "--name-only", "--diff-filter=U"])?;
     Ok(out
         .lines()
@@ -911,4 +1101,111 @@ pub fn count(repo: &Path, spec: &str) -> Result<usize> {
     out.trim()
         .parse()
         .with_context(|| format!("counting {spec}: {}", out.trim()))
+}
+
+/// The tree of merging `theirs` into `ours`, written to the object store without touching any
+/// index or work tree (`git merge-tree --write-tree`, git 2.38 or later). `Err` carries the paths
+/// that conflict. Plumbing for `gate.rs`.
+pub(crate) fn merge_tree(
+    repo: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<std::result::Result<String, Vec<String>>> {
+    let out = run(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            ours,
+            theirs,
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let tree = lines.next().unwrap_or("").trim().to_string();
+    match out.status.code() {
+        Some(0) if !tree.is_empty() => Ok(Ok(tree)),
+        Some(1) => Ok(Err(lines
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())),
+        _ => bail!(
+            "git merge-tree failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// A commit object for `tree` with `parents` and `message`, made without touching any ref, index
+/// or work tree. Author and committer are the configured user. Plumbing for `gate.rs`.
+pub(crate) fn commit_tree(
+    repo: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String> {
+    let mut args = vec!["commit-tree", tree];
+    for p in parents {
+        args.extend_from_slice(&["-p", p]);
+    }
+    args.extend_from_slice(&["-m", message]);
+    Ok(git_out(repo, &args)?.trim().to_string())
+}
+
+/// Move the index and work tree of `repo` from commit `from` to commit `to` as `git checkout`
+/// does (`git read-tree -m -u`): files the two commits share unchanged keep any uncommitted edit.
+/// Refused, with nothing changed, when an edited or untracked file is one the move would
+/// overwrite; `Err` carries git's explanation. No ref moves. Plumbing for `gate.rs`.
+pub(crate) fn move_checkout(
+    repo: &Path,
+    from: &str,
+    to: &str,
+) -> Result<std::result::Result<(), String>> {
+    let out = run(repo, &["read-tree", "-m", "-u", from, to])?;
+    if out.status.success() {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    }
+}
+
+/// Tracked files with uncommitted changes (staged or not), as paths.
+pub fn edited_paths(repo: &Path) -> Result<Vec<String>> {
+    Ok(
+        git_out(repo, &["status", "--porcelain", "--untracked-files=no"])?
+            .lines()
+            .map(|l| l.get(3..).unwrap_or(l).to_string())
+            .collect(),
+    )
+}
+
+/// Set uncommitted tracked changes aside (`git stash push`) under `message`. False when there was
+/// nothing to set aside. Plumbing for `gate.rs`.
+pub(crate) fn stash_push(repo: &Path, message: &str) -> Result<bool> {
+    let before = run(repo, &["rev-parse", "-q", "--verify", "refs/stash"])?;
+    git_out(repo, &["stash", "push", "-q", "-m", message])?;
+    let after = run(repo, &["rev-parse", "-q", "--verify", "refs/stash"])?;
+    Ok(after.stdout != before.stdout)
+}
+
+/// Re-apply the newest stash entry onto the checked-out commit and drop it. When the edits do not
+/// apply cleanly the work tree and index are put back to `head` and the entry is kept; returns
+/// whether it applied. Plumbing for `gate.rs`.
+pub(crate) fn stash_restore(repo: &Path, head: &str) -> Result<bool> {
+    if run(repo, &["stash", "apply", "-q"])?.status.success() {
+        git_out(repo, &["stash", "drop", "-q"])?;
+        return Ok(true);
+    }
+    git_out(repo, &["reset", "-q", "--hard", head])?;
+    Ok(false)
+}
+
+/// Record `sha` as `ORIG_HEAD`, the commit `git reset --hard ORIG_HEAD` returns to.
+pub(crate) fn set_orig_head(repo: &Path, sha: &str) -> Result<()> {
+    git_out(repo, &["update-ref", "ORIG_HEAD", sha])?;
+    Ok(())
 }

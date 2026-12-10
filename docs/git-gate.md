@@ -26,8 +26,12 @@ argument list that leads with a write verb (`["update-ref", â€¦]`, `["merge", â€
 - **Create-only.** `squish --into` uses `create_branch`, which refuses an existing branch.
 - **Deliberate rewinds** (integrate moving `--stack` back to the part that builds) use
   `move_tool_ref` with the old tip as the expected value, and print that tip.
-- **The checked-out branch** changes only through `merge_into_head`: refused on a detached HEAD, an
-  operation in progress, or uncommitted tracked changes; a conflicting merge is aborted.
+- **The checked-out branch** changes only through `merge_into_head`: refused on a detached HEAD or
+  an operation in progress. The merge is computed from commits alone (`git merge-tree`,
+  `git commit-tree`), so uncommitted edits play no part in it; the checkout is then moved onto the
+  merge as `git checkout` moves it, keeping the edits. Edits to files the merge also changes are
+  stashed, carried across and re-applied, and stay in the stash only if they no longer apply. A
+  conflicting merge changes nothing. Needs git 2.38 or later.
 - **Refusals are safe.** `Outcome::ok()` turns a refusal into an error carrying its reason and
   recovery; nothing was written.
 

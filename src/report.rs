@@ -177,6 +177,11 @@ fn print_row(r: &Record) {
     if !r.conflict_files.is_empty() {
         println!("      conflicts: {}", r.conflict_files.join(", "));
     }
+    if let Some(e) = &r.verdict {
+        for l in e.detail() {
+            println!("      {l}");
+        }
+    }
     if matches!(r.status, Status::BuildBreaks) && !r.error_excerpt.is_empty() {
         if let Some(first) = r.error_excerpt.lines().next() {
             println!("      {first}");

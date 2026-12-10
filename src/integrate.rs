@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::build::{self, BuildOutcome};
-use crate::git::{self, StackStep};
+use crate::git;
 use crate::stack::{Applied, End, Left, Probe, Reason};
 use crate::worktree::Worktree;
 
@@ -68,6 +68,10 @@ pub struct StackRecord {
     /// the outcome on the original.
     #[serde(default)]
     pub source: Option<String>,
+    /// Whether the commit carries `source` in (a pick) or takes it out (a revert), read from the
+    /// same line as `source`. Absent in records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<git::Direction>,
     pub short: String,
     pub subject: String,
     pub outcome: Outcome,
@@ -83,11 +87,26 @@ pub struct StackRecord {
     /// subject.
     #[serde(default)]
     pub suggestions: Vec<String>,
+    /// The hunk-by-hunk examination of a pick that conflicted (`verdict::examine`): why it did not
+    /// apply, or that the stack already carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Examination>,
+    /// For a commit dropped on a remembered break, when it broke (`memo`); it was not built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<String>,
+    /// For a commit whose pick conflicted but which joined the stack anyway (`stack::Step::note`):
+    /// the list tag (`rr`, `ws`, `ref`) and how it was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<(String, String)>,
+    /// For a breaker: the diagnosis in terms of commits (`diagnose`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnosis: Vec<String>,
 }
 
 impl StackRecord {
-    /// The record of `sha` (`short`, `subject`) on `base` with `outcome`; `source` is read from
-    /// its message (`source_of`). The one constructor integrate and squish share.
+    /// The record of `sha` (`short`, `subject`) on `base` with `outcome`; `source` and
+    /// `direction` are read from its message (`provenance_of`). The one constructor integrate and
+    /// squish share.
     pub fn new(
         repo: &Path,
         base: &str,
@@ -96,10 +115,12 @@ impl StackRecord {
         subject: &str,
         outcome: Outcome,
     ) -> StackRecord {
+        let prov = provenance_of(repo, sha);
         StackRecord {
             base: base.to_string(),
             commit: sha.to_string(),
-            source: source_of(repo, sha),
+            direction: prov.as_ref().map(|(_, d)| *d),
+            source: prov.map(|(s, _)| s),
             short: short.to_string(),
             subject: subject.to_string(),
             outcome,
@@ -108,6 +129,10 @@ impl StackRecord {
             log_path: None,
             conflict_files: Vec::new(),
             suggestions: Vec::new(),
+            verdict: None,
+            remembered: None,
+            applied: None,
+            diagnosis: Vec::new(),
         }
     }
 
@@ -124,15 +149,31 @@ impl StackRecord {
     ) -> StackRecord {
         let outcome = match reason {
             Reason::Conflict { .. } => Outcome::Conflict,
-            Reason::Breaks { .. } => Outcome::Breaks,
+            Reason::Breaks { .. } | Reason::Known(_) => Outcome::Breaks,
         };
         let mut r = StackRecord::new(repo, base, sha, short, subject, outcome);
         match reason {
-            Reason::Conflict { files } => r.conflict_files = files.clone(),
-            Reason::Breaks { code, excerpt, log } => {
+            Reason::Conflict { files, exam } => {
+                r.conflict_files = files.clone();
+                r.verdict = exam.clone();
+            }
+            Reason::Breaks {
+                code,
+                excerpt,
+                log,
+                why,
+            } => {
                 r.build_code = Some(*code);
                 r.error_excerpt = excerpt.clone();
                 r.log_path = Some(log.to_string_lossy().into_owned());
+                r.diagnosis = why.clone();
+            }
+            Reason::Known(e) => {
+                r.build_code = Some(e.code);
+                r.error_excerpt = e.excerpt.clone();
+                r.log_path = Some(e.log.clone());
+                r.remembered = Some(e.since());
+                r.diagnosis = e.why.clone();
             }
         }
         r.suggestions = suggestions;
@@ -141,16 +182,57 @@ impl StackRecord {
 }
 
 /// Write `records` as `integrate.jsonl` in `run_dir` (created when missing), replacing any
-/// earlier pass's.
+/// earlier pass's, and append them to `integrate-history.jsonl` there, which keeps every pass.
 pub fn write_records(run_dir: &Path, records: &[StackRecord]) -> Result<()> {
+    use std::io::Write as _;
     std::fs::create_dir_all(run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let mut text = String::new();
     for r in records {
         text.push_str(&serde_json::to_string(r)?);
         text.push('\n');
     }
+    let history = history_path(run_dir);
+    // A history file that does not exist yet starts with the pass already on disk (written before
+    // the history was kept), so that pass's outcomes are not lost.
+    let earlier = if history.exists() {
+        String::new()
+    } else {
+        std::fs::read_to_string(records_path(run_dir)).unwrap_or_default()
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&history)
+        .and_then(|mut f| f.write_all(format!("{earlier}{text}").as_bytes()))
+        .with_context(|| format!("writing {}", history.display()))?;
     let path = records_path(run_dir);
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The run directory of integrate passes started from the browser: their records
+/// (`integrate.jsonl`, `integrate-history.jsonl`) and report.
+pub fn browser_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(git::common_dir(repo)?
+        .join("benos-kernel-tool")
+        .join("integrate")
+        .join("browser"))
+}
+
+/// The file every integration pass in a run directory appends its outcomes to, oldest first.
+pub fn history_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("integrate-history.jsonl")
+}
+
+/// Read the outcomes of every pass kept in `run_dir`, oldest first (the last pass alone when no
+/// history is kept there yet); empty when there are none.
+pub fn load_all_records(run_dir: &Path) -> Vec<StackRecord> {
+    let history = history_path(run_dir);
+    let path = if history.exists() {
+        history
+    } else {
+        records_path(run_dir)
+    };
+    parse_records(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
 /// The file an integration pass writes its per-commit outcomes to.
@@ -160,9 +242,12 @@ pub fn records_path(run_dir: &Path) -> PathBuf {
 
 /// Read an integration pass's per-commit outcomes; empty when there are none.
 pub fn load_records(run_dir: &Path) -> Vec<StackRecord> {
-    std::fs::read_to_string(records_path(run_dir))
-        .unwrap_or_default()
-        .lines()
+    parse_records(&std::fs::read_to_string(records_path(run_dir)).unwrap_or_default())
+}
+
+/// The records in `text`, one JSON object per line; unreadable lines are skipped.
+fn parse_records(text: &str) -> Vec<StackRecord> {
+    text.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
 }
@@ -217,7 +302,11 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
     // The whole selection is excluded from gap-closer suggestions (it is what is already being
     // applied), and so are the originals of exported copies.
     let mut selection: HashSet<String> = ordered.iter().cloned().collect();
-    selection.extend(ordered.iter().filter_map(|c| source_of(&cfg.repo, c)));
+    selection.extend(
+        ordered
+            .iter()
+            .filter_map(|c| provenance_of(&cfg.repo, c).map(|(s, _)| s)),
+    );
 
     std::fs::create_dir_all(&cfg.run_dir)
         .with_context(|| format!("creating run dir {}", cfg.run_dir.display()))?;
@@ -239,6 +328,11 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
     let mut stack: Vec<Applied> = Vec::new();
     let skipped: RefCell<Vec<git::Commit>> = RefCell::new(Vec::new());
     let dropped: RefCell<Vec<Dropped>> = RefCell::new(Vec::new());
+    // Commits found already carried by examining a conflicting pick, with the examination.
+    let carried: RefCell<HashMap<String, crate::verdict::Examination>> =
+        RefCell::new(HashMap::new());
+    // Commits applied in a reference tree's version, with the line naming it.
+    let mut resolved: HashMap<String, (String, String)> = HashMap::new();
     let mut commits = Vec::new();
     for sha in &ordered {
         commits.push(git::describe(&cfg.repo, sha)?);
@@ -255,17 +349,41 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
                 skipped.borrow_mut().push(commit);
                 return Ok(());
             }
+            Left::Included(exam) => {
+                println!(
+                    "integrate: {} {}: the stack already carries it: {}",
+                    commit.short,
+                    commit.subject,
+                    exam.summary()
+                );
+                carried.borrow_mut().insert(commit.sha.clone(), exam);
+                skipped.borrow_mut().push(commit);
+                return Ok(());
+            }
             Left::Dropped(r) => r,
         };
         let paths = match &reason {
-            Reason::Conflict { files } => {
+            Reason::Conflict { files, exam } => {
                 println!(
                     "integrate: {} {} conflicts with the stack ({} file(s)); dropped",
                     commit.short,
                     commit.subject,
                     files.len()
                 );
+                if let Some(e) = exam {
+                    println!("  {}", e.summary());
+                }
                 files.clone()
+            }
+            Reason::Known(e) => {
+                println!(
+                    "integrate: {} {} broke the build before on the same files ({}); dropped \
+                     without building",
+                    commit.short,
+                    commit.subject,
+                    e.since()
+                );
+                git::changed_paths(&cfg.repo, sha).unwrap_or_default()
             }
             Reason::Breaks { .. } => {
                 println!(
@@ -305,12 +423,13 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
             total,
             &format!("applying {} of {total}: {}", i + 1, commit.short),
         );
-        match crate::stack::apply(wt.path(), &mut stack, &commit.sha, &message(&commit.sha)?)? {
-            StackStep::Committed => {}
-            StackStep::Empty => leave(&commit.sha, Left::Empty)?,
-            StackStep::Conflict { files } => {
-                leave(&commit.sha, Left::Dropped(Reason::Conflict { files }))?
-            }
+        let step = crate::stack::apply(wt.path(), &mut stack, &commit.sha, &message(&commit.sha)?)?;
+        if let Some((tag, line)) = step.note() {
+            println!("integrate: {} {}: {line}", commit.short, commit.subject);
+            resolved.insert(commit.sha.clone(), (tag.to_string(), line));
+        }
+        if let Some(how) = step.left() {
+            leave(&commit.sha, how)?;
         }
     }
     if stack.is_empty() {
@@ -321,6 +440,8 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
             &[],
             &skipped.borrow(),
             &dropped.borrow(),
+            &carried.borrow(),
+            &resolved,
         );
         write_records(&cfg.run_dir, &records)?;
         if dropped.borrow().is_empty() {
@@ -406,7 +527,10 @@ pub fn run(cfg: &IntegrateConfig) -> Result<()> {
     let dropped = dropped.into_inner();
 
     progress(total, total, "done");
-    let records = outcome_records(&cfg.repo, &base, &commits, &kept, &skipped, &dropped);
+    let carried = carried.into_inner();
+    let records = outcome_records(
+        &cfg.repo, &base, &commits, &kept, &skipped, &dropped, &carried, &resolved,
+    );
     write_records(&cfg.run_dir, &records)?;
     if kept.is_empty() {
         report_none_build(&commits, &dropped, &short_base);
@@ -587,7 +711,7 @@ fn report_dropped(dropped: &[Dropped]) {
     println!("\ndropped: {}", dropped.len());
     for d in dropped {
         match &d.reason {
-            Reason::Conflict { files } => {
+            Reason::Conflict { files, exam } => {
                 println!(
                     "  {}  {}  — conflicts with the stack in {} file(s):",
                     d.commit.short,
@@ -597,13 +721,37 @@ fn report_dropped(dropped: &[Dropped]) {
                 for f in files {
                     println!("    {f}");
                 }
+                for line in exam.iter().flat_map(|e| e.detail()) {
+                    println!("    {line}");
+                }
             }
-            Reason::Breaks { code, excerpt, log } => {
+            Reason::Known(e) => {
+                println!(
+                    "  {}  {}  — breaks the build (exit {}), not built: {}:",
+                    d.commit.short,
+                    d.commit.subject,
+                    e.code,
+                    e.since()
+                );
+                for line in e.excerpt.lines().chain(e.why.iter().map(String::as_str)) {
+                    println!("    {line}");
+                }
+                println!("    log: {}  (BKT_RETRY_KNOWN=true builds it again)", e.log);
+            }
+            Reason::Breaks {
+                code,
+                excerpt,
+                log,
+                why,
+            } => {
                 println!(
                     "  {}  {}  — breaks the build (exit {code}):",
                     d.commit.short, d.commit.subject
                 );
                 for line in excerpt.lines() {
+                    println!("    {line}");
+                }
+                for line in why {
                     println!("    {line}");
                 }
                 println!("    log: {}", log.display());
@@ -621,6 +769,8 @@ fn outcome_records(
     kept: &[git::Commit],
     skipped: &[git::Commit],
     dropped: &[Dropped],
+    carried: &HashMap<String, crate::verdict::Examination>,
+    resolved: &HashMap<String, (String, String)>,
 ) -> Vec<StackRecord> {
     chosen
         .iter()
@@ -642,9 +792,13 @@ fn outcome_records(
                     suggestions,
                 ))
             } else if kept.iter().any(|k| k.sha == c.sha) {
-                Some(rec(Outcome::Built))
+                let mut r = rec(Outcome::Built);
+                r.applied = resolved.get(&c.sha).cloned();
+                Some(r)
             } else if skipped.iter().any(|k| k.sha == c.sha) {
-                Some(rec(Outcome::AlreadyPresent))
+                let mut r = rec(Outcome::AlreadyPresent);
+                r.verdict = carried.get(&c.sha).cloned();
+                Some(r)
             } else {
                 None
             }
@@ -652,12 +806,12 @@ fn outcome_records(
         .collect()
 }
 
-/// The commit `sha` carries in or takes out, from its message: a cherry-pick trailer or a revert
-/// body. The last such line decides: an ACK commit may carry a mainline cherry-pick trailer of its own
-/// above the one an export appends.
-fn source_of(repo: &Path, sha: &str) -> Option<String> {
+/// The commit `sha` carries in or takes out, and which, from its message: a cherry-pick trailer or a
+/// revert body. The last such line decides: an ACK commit may carry a mainline cherry-pick trailer of
+/// its own above the one an export appends.
+fn provenance_of(repo: &Path, sha: &str) -> Option<(String, git::Direction)> {
     let msg = git::message(repo, sha).ok()?;
-    crate::pending::provenance(&msg).map(|(s, _)| s)
+    crate::pending::provenance(&msg)
 }
 
 /// List the gap-closer suggestions, when any were found.
@@ -671,5 +825,58 @@ fn print_suggestions(suggestions: &[git::Commit]) {
     );
     for c in suggestions {
         println!("    {}  {}", c.short, c.subject);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(commit: &str, outcome: Outcome) -> StackRecord {
+        StackRecord {
+            base: "b".into(),
+            commit: commit.into(),
+            source: None,
+            direction: None,
+            short: commit.into(),
+            subject: commit.into(),
+            outcome,
+            build_code: None,
+            error_excerpt: String::new(),
+            log_path: None,
+            conflict_files: Vec::new(),
+            suggestions: Vec::new(),
+            verdict: None,
+            remembered: None,
+            applied: None,
+            diagnosis: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_pass_is_kept_and_a_pass_from_before_the_history_is_taken_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A pass written before the history was kept: only `integrate.jsonl` exists.
+        let old = serde_json::to_string(&record("a", Outcome::Breaks)).unwrap();
+        std::fs::write(records_path(d), format!("{old}\n")).unwrap();
+        assert_eq!(load_all_records(d).len(), 1);
+
+        write_records(d, &[record("b", Outcome::Built)]).unwrap();
+        write_records(d, &[record("a", Outcome::Built)]).unwrap();
+        let last: Vec<_> = load_records(d).into_iter().map(|r| r.commit).collect();
+        assert_eq!(last, ["a"]);
+        let all: Vec<_> = load_all_records(d)
+            .into_iter()
+            .map(|r| (r.commit, r.outcome))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                ("a".to_string(), Outcome::Breaks),
+                ("b".to_string(), Outcome::Built),
+                ("a".to_string(), Outcome::Built),
+            ]
+        );
     }
 }

@@ -317,6 +317,7 @@ fn as_irrelevant(prev: &Record) -> Record {
         duration_secs: 0,
         error_excerpt: String::new(),
         log_path: None,
+        verdict: None,
         ..prev.clone()
     }
 }
@@ -418,6 +419,20 @@ fn classify_one(
         )));
     }
 
+    // Another copy of the same mainline commit in the base: recorded as already applied without
+    // a pick, which could apply cleanly and duplicate the change.
+    if let Some((tree, origin)) = crate::survey::carried_in(&cfg.repo, base, &cand.sha) {
+        let exam = crate::verdict::same_origin(&cfg.repo, &tree, &origin);
+        eprintln!(
+            "[{idx}/{total}] {} {} — {}",
+            cand.short,
+            crate::text::fit(&cand.subject, 50),
+            exam.summary()
+        );
+        let mut rec = base_record(base, cand, Status::AlreadyApplied, changed, &ann);
+        rec.verdict = Some(exam);
+        return Ok(Some(rec));
+    }
     git::reset_to(wt, base).context("resetting work tree before candidate")?;
     let apply = git::cherry_pick(wt, &cand.sha).context("cherry-picking candidate")?;
 
@@ -437,14 +452,35 @@ fn classify_one(
             )))
         }
         ApplyOutcome::Conflict { files } => {
+            // The examination runs on the clean base; a failure leaves a plain conflict.
+            git::reset_to(wt, base).ok();
+            let mut exam = crate::verdict::examine(wt, &cand.sha, cfg.cve_index.as_ref()).ok();
+            let carried = exam.as_ref().is_some_and(|e| e.verdict.is_included());
+            if let Some(e) = exam.as_mut().filter(|_| !carried) {
+                e.references = crate::reference::lookup(wt, &cand.sha).unwrap_or_default();
+            }
+            let note = exam
+                .as_ref()
+                .map_or(String::new(), |e| format!(": {}", e.summary()));
             eprintln!(
-                "[{idx}/{total}] {} {} — conflict ({} files)",
+                "[{idx}/{total}] {} {} — {} ({} files){note}",
                 cand.short,
                 crate::text::fit(&cand.subject, 50),
+                if carried {
+                    "already carried"
+                } else {
+                    "conflict"
+                },
                 files.len()
             );
-            let mut rec = base_record(base, cand, Status::Conflict, changed, &ann);
+            let status = if carried {
+                Status::AlreadyApplied
+            } else {
+                Status::Conflict
+            };
+            let mut rec = base_record(base, cand, status, changed, &ann);
             rec.conflict_files = files;
+            rec.verdict = exam;
             git::reset_to(wt, base).ok();
             Ok(Some(rec))
         }
@@ -532,6 +568,7 @@ pub fn base_record(
         cve_introduces: ann.cve_introduces.clone(),
         fixes: ann.fixes,
         cc_stable: ann.cc_stable,
+        verdict: None,
     }
 }
 

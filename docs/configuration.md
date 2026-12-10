@@ -54,11 +54,17 @@ Two separate budgets:
 | key | role | used for |
 |---|---|---|
 | `BKT_CORES` | foreground: commands the user runs, the browser's own actions | survey git processes, `BKT_JOBS` for builds |
-| `BKT_BG_CORES` | background: the secure worker (and its first scan) | survey git processes, `BKT_JOBS`, `taskset` pinning at `nice 19` |
+| `BKT_BG_CORES` | background: the secure worker (and its first scan) | survey git processes, `BKT_JOBS`, `taskset` pinning, at niceness `BKT_BG_NICE` |
 
 Unset (or 0) means every core on the machine. The secure worker marks its process `Background`
 (`config::set_role`); everything else is `Foreground`. `secure --cores N` overrides `BKT_BG_CORES`
 for that worker. `BKT_SURVEY_JOBS` is gone: the survey uses the cores of the role it runs in.
+
+`BKT_BG_NICE` (default 0) sets the niceness of the worker's builds. At 0 they are in the same
+scheduling class as ordinary processes and as containers started by docker, so a CI runner that
+starts while a build runs shares the cores with it; the build keeps running either way. 19 is the
+previous behaviour: the build gets about 1.5% of a contended core against any niceness-0 process.
+Values outside -20..19 are ignored; a negative value needs `CAP_SYS_NICE`.
 
 ## Keys
 
@@ -77,6 +83,7 @@ for that worker. `BKT_SURVEY_JOBS` is gone: the survey uses the cores of the rol
 | `BKT_PATCH_DIR` | `--patch-dir` | `toboggan-patches` | parent of exported patch series |
 | `BKT_CORES` | | all cores | foreground core budget |
 | `BKT_BG_CORES` | `--bg-cores`, `secure --cores` | all cores | background core budget |
+| `BKT_BG_NICE` | | 0 | niceness of the worker's builds (19: yield to every other process) |
 | `BKT_DISK_MIN` | `--disk-min` | | free-space floor for the worker |
 | `BKT_NO_FIRST_SCAN` | `--no-first-scan` | | skip the worker's first scan |
 | `BKT_VULNS_PULL` | `--vulns-pull` | 21600 s | vulns pull interval while idle |
@@ -85,6 +92,8 @@ for that worker. `BKT_SURVEY_JOBS` is gone: the survey uses the cores of the rol
 | `BKT_BATCH` | | 25 | commits per integrate batch ([batches.md](batches.md)) |
 | `BKT_CANDIDATES` | | 50 | apply-checked build candidates the worker keeps per base |
 | `BKT_FAIL_STREAK` | | 5 | background build failures in a row before the worker stops building on a base |
+| `BKT_REFERENCE` | | | reference trees: `name=<ref>` or `name=<url>#<branch>`, space-separated; URL entries are fetched blob-less by `toboggan refs --fetch` ([reference trees](../README.md#apply-verdicts-and-remembered-breaks)) |
+| `BKT_RETRY_KNOWN` | | false | `true`: build commits again although a break is remembered for them ([apply verdicts](../README.md#apply-verdicts-and-remembered-breaks)) |
 | `BKT_EVENTS` | | | where a command writes its JSON event stream: `-`, `fd:N`, a path ([events.md](events.md)) |
 | `BKT_WORKTREE` | `build-safe --own-worktree` | | (set by toboggan for every build) |
 

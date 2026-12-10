@@ -191,3 +191,29 @@ fn unit_names_are_stable_per_repository() {
     assert_ne!(a, secure::unit_name(Path::new("/k/b")));
     assert!(a.starts_with("toboggan-secure-") && a.len() == "toboggan-secure-".len() + 8);
 }
+
+/// Reverts go newest first, in the order `order` gives them (`export::order_reverts`): a commit
+/// is reverted before the one it was built on.
+#[test]
+fn reverts_are_scheduled_newest_first() {
+    let order: Vec<String> = ["t2", "t1", "a1"].iter().map(|s| s.to_string()).collect();
+    let items = vec![
+        Item {
+            way: Way::Revert,
+            ..item("t1", Band::Tree)
+        },
+        Item {
+            way: Way::Revert,
+            ..item("t2", Band::Tree)
+        },
+        item("a1", Band::Above),
+    ];
+    let got: Vec<Vec<String>> = secure::schedule(&items, &order, 5)
+        .iter()
+        .map(|b| b.iter().map(|i| i.sha.clone()).collect())
+        .collect();
+    assert_eq!(
+        got,
+        vec![vec!["a1".to_string()], vec!["t2".into(), "t1".into()]]
+    );
+}

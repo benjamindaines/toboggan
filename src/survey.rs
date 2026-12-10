@@ -56,6 +56,12 @@ pub struct Survey {
     pub tree: HashMap<String, TreeHit>,
     /// Whether the history scan for CVEs ran (a CVE index was given).
     pub tree_scanned: bool,
+    /// Upstream commits the base carries as another copy of the same mainline commit: upstream sha
+    /// to (the base's commit, the mainline sha both name). A stable copy (`commit X upstream`) and
+    /// an Android `UPSTREAM:` pick (`cherry picked from commit X`) of one fix differ in context and
+    /// patch id, and the Android pick sits in history the base shares with upstream, where no
+    /// trailer scan of the base's own commits looks.
+    pub carried_as: HashMap<String, (String, String)>,
     /// Notes on parts that could not be done (no common history, git failures).
     pub notes: Vec<String>,
 }
@@ -103,6 +109,10 @@ pub fn run_with(
         Ok(found) => cache.add_provenance(base, found),
         Err(e) => s.notes.push(format!("provenance scan: {e:#}")),
     }
+    match same_origin(repo, base, upstream, &cache, jobs) {
+        Ok(m) => s.carried_as = m,
+        Err(e) => s.notes.push(format!("same-origin match: {e:#}")),
+    }
     if let Some(index) = index {
         match tree_cves(repo, base, index, &mut cache, jobs) {
             Ok(hits) => {
@@ -116,7 +126,7 @@ pub fn run_with(
 }
 
 /// What earlier surveys of the repository computed, held under an exclusive lock.
-struct Cache {
+pub struct Cache {
     dir: PathBuf,
     /// Changed paths per commit.
     paths: HashMap<String, Vec<String>>,
@@ -259,8 +269,15 @@ impl Cache {
 }
 
 fn read_lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|t| t.lines().map(String::from).collect())
+    // Lossy decode: one non-UTF-8 line (a commit subject in the provenance cache) would otherwise
+    // fail the whole read and discard the cache file.
+    std::fs::read(path)
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -544,6 +561,134 @@ fn provenance_of(repo: &Path, shas: &[String]) -> Result<HashMap<String, Vec<Str
         }
     }
     Ok(found)
+}
+
+/// The commit reachable from `head` that carries another copy of `sha`'s mainline commit, with
+/// that mainline sha: `sha`'s provenance lines (and its own sha) looked up in the provenance cache
+/// of earlier surveys. `None` without a cache, or when no copy is reachable from `head`. Read
+/// without the survey lock: the cache files are only appended to.
+pub fn carried_in(repo: &Path, head: &str, sha: &str) -> Option<(String, String)> {
+    let file = crate::git::common_dir(repo)
+        .ok()?
+        .join("benos-kernel-tool")
+        .join("survey")
+        .join(PROV_FILE);
+    let message = crate::git::message(repo, sha).ok()?;
+    let own = crate::git::resolve(repo, sha).ok()?;
+    let keys: Vec<String> = from_message(&message)
+        .upstream_shas
+        .into_iter()
+        .chain(std::iter::once(own.clone()))
+        .collect();
+    let index = by_mainline(&file)?;
+    for k in &keys {
+        for t in index.get(k).into_iter().flatten() {
+            if *t != own && crate::git::is_ancestor(repo, t, head).unwrap_or(false) {
+                return Some((t.clone(), k.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// The commit reachable from `head` that carries `sha`'s change under another sha: the copy the
+/// provenance cache names (`carried_in`), else a commit outside `sha`'s own history whose message
+/// holds `(cherry picked from commit <sha>)` or the tool's `bkt-stack <short sha>` trailer.
+/// `None` when the tree carries no copy that says where it came from.
+pub fn tree_copy(repo: &Path, head: &str, sha: &str) -> Option<String> {
+    if let Some((t, _)) = carried_in(repo, head, sha) {
+        return Some(t);
+    }
+    let full = crate::git::resolve(repo, sha).ok()?;
+    let out = crate::git::git_out(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--format=%H",
+            "--fixed-strings",
+            &format!("--grep=(cherry picked from commit {full})"),
+            &format!("--grep=bkt-stack {}", &full[..12]),
+            head,
+            &format!("^{full}"),
+        ],
+    )
+    .ok()?;
+    let t = out.trim();
+    (t.len() == 40).then(|| t.to_string())
+}
+
+/// The provenance cache file read as mainline sha to the commits naming it. Kept in memory per
+/// file and re-read when the file has grown, so a sweep asking per candidate reads it once.
+fn by_mainline(file: &Path) -> Option<std::sync::Arc<HashMap<String, Vec<String>>>> {
+    type Index = (PathBuf, u64, std::sync::Arc<HashMap<String, Vec<String>>>);
+    static CACHE: Mutex<Option<Index>> = Mutex::new(None);
+    let len = std::fs::metadata(file).ok()?.len();
+    let mut guard = CACHE.lock().ok()?;
+    if let Some((p, l, idx)) = guard.as_ref() {
+        if p == file && *l == len {
+            return Some(idx.clone());
+        }
+    }
+    let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+    for line in read_lines(file) {
+        let mut f = line.split(' ');
+        let Some(t) = f.next().filter(|s| s.len() == 40) else {
+            continue;
+        };
+        for u in f {
+            idx.entry(u.to_string()).or_default().push(t.to_string());
+        }
+    }
+    let idx = std::sync::Arc::new(idx);
+    *guard = Some((file.to_path_buf(), len, idx.clone()));
+    Some(idx)
+}
+
+/// Upstream commits (`base..upstream`) that name a mainline commit through a provenance line when
+/// the base's history holds another commit naming the same one (from the provenance cache, kept to
+/// commits reachable from `base`). Upstream sha to (base commit, mainline sha). A commit whose own
+/// sha is named counts too: an upstream row may be the mainline commit itself.
+pub fn same_origin(
+    repo: &Path,
+    base: &str,
+    upstream: &str,
+    cache: &Cache,
+    jobs: usize,
+) -> Result<HashMap<String, (String, String)>> {
+    // Mainline sha to the scanned commits naming it.
+    let mut by_mainline: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (sha, ups) in &cache.prov {
+        for u in ups {
+            by_mainline
+                .entry(u.as_str())
+                .or_default()
+                .push(sha.as_str());
+        }
+    }
+    let rows = rev_list(repo, &[upstream, &format!("^{base}")])?;
+    let row_prov = parallel(&rows, jobs, |chunk| provenance_of(repo, chunk))?;
+    // Each upstream row's keys: the mainline shas it names, and its own sha.
+    let mut wanted: Vec<(String, String, String)> = Vec::new();
+    for row in &rows {
+        let named = row_prov.get(row).cloned().unwrap_or_default();
+        for key in named.iter().chain(std::iter::once(row)) {
+            for t in by_mainline.get(key.as_str()).into_iter().flatten() {
+                if *t != row {
+                    wanted.push((row.clone(), t.to_string(), key.clone()));
+                }
+            }
+        }
+    }
+    let candidates: HashSet<String> = wanted.iter().map(|(_, t, _)| t.clone()).collect();
+    let in_base = crate::git::ancestors_among(repo, base, &candidates)?;
+    let mut out = HashMap::new();
+    for (row, t, key) in wanted {
+        if in_base.contains(&t) {
+            out.entry(row).or_insert((t, key));
+        }
+    }
+    Ok(out)
 }
 
 /// CVE introducers and fixes in the whole history of `base`: commits the index names by their

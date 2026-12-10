@@ -45,6 +45,9 @@ pub struct Entry {
 pub struct Pending {
     /// The branches read, in name order, each with its count of unmerged commits.
     pub branches: Vec<(String, usize)>,
+    /// For each of `branches`, in the same order: every unmerged commit's source and direction,
+    /// oldest first, duplicates across branches included (`entries` keeps the first copy only).
+    pub marks: Vec<Vec<(Option<String>, Direction)>>,
     /// Unmerged commits, oldest first within each branch, branches in name order; one entry per
     /// (source, direction), the first branch that carries it.
     pub entries: Vec<Entry>,
@@ -72,6 +75,13 @@ pub fn provenance(message: &str) -> Option<(String, Direction)> {
     })
 }
 
+/// The change a side-branch commit carries: its provenance (source and direction), else its own
+/// sha as a pick. The key every flow compares batch commits by, so a revert of a commit and a pick
+/// of it are never taken for each other.
+pub fn change_of(message: &str, own: &str) -> (String, Direction) {
+    provenance(message).unwrap_or_else(|| (own.to_string(), Direction::Pick))
+}
+
 /// Scan `toboggan/*` (or only `only`, when non-empty) for commits `into` does not hold.
 pub fn scan(repo: &Path, into: &str, only: &[String]) -> Result<Pending> {
     let names = if only.is_empty() {
@@ -86,8 +96,13 @@ pub fn scan(repo: &Path, into: &str, only: &[String]) -> Result<Pending> {
         let mut commits = git::log_unmerged(repo, into, &name)?;
         commits.reverse();
         out.branches.push((name.clone(), commits.len()));
+        let mut marks = Vec::with_capacity(commits.len());
         for c in commits {
             let prov = provenance(&c.body);
+            marks.push(match &prov {
+                Some((sha, dir)) => (Some(sha.clone()), *dir),
+                None => (None, Direction::Pick),
+            });
             let fresh = match &prov {
                 Some((sha, dir)) => seen.insert((sha.clone(), *dir == Direction::Pick)),
                 None => seen_own.insert(c.commit.sha.clone()),
@@ -107,6 +122,7 @@ pub fn scan(repo: &Path, into: &str, only: &[String]) -> Result<Pending> {
                 subject: c.commit.subject,
             });
         }
+        out.marks.push(marks);
     }
     Ok(out)
 }

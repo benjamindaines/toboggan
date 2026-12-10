@@ -1,7 +1,8 @@
-// Squish: flatten a set of sibling side branches (the `toboggan/*` export and integrate stacks) into
-// one new linear branch on a base, by replaying every distinct commit they carry, de-duplicated, as a
-// discrete commit with its own author and message. Issue #2 holds the design; this is its `replay`
-// mode, the kernel default.
+// Squish: flatten a set of batches (the `toboggan/*` exports) into one new linear branch on a base,
+// by replaying every distinct commit they carry, de-duplicated, as a discrete commit with its own
+// author and message. Issue #2 holds the design; this is its `replay` mode, the kernel default.
+// docs/verbs.md is the contract: squish is the one combine mechanism, and integrate and merge take
+// their content from it (S1-S10, I1-I6, M1-M5 there).
 //
 // Plan. Each branch contributes `base..branch` less what the base already holds as a patch-identical
 // copy (`git log --cherry-pick --right-only`), oldest first, in the branch's own order: every stack
@@ -22,8 +23,9 @@
 // Run. The plan is replayed in a throwaway work tree on the base. The first conflict halts the run
 // and the report names the conflicting files and the commits already replayed that touched them; a
 // build command, when given, builds the result once and a failure halts likewise. Only a run that
-// applies (and, with a build command, builds) writes the new branch, which must not exist yet; no
-// source branch is touched and nothing is pushed. Every run writes its report under
+// applies (and, with a build command, builds) writes the new branch, which must not exist yet (the
+// preview, `gate::ns::PREVIEW`, is moved instead); no source branch is touched and nothing is
+// pushed. Every run writes its report under
 // `<git-common-dir>/benos-kernel-tool/squish/<into>/report.txt`.
 
 use anyhow::{bail, Context, Result};
@@ -33,7 +35,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::build::{self, BuildOutcome};
-use crate::git::{self, Direction, StackStep};
+use crate::git::{self, Direction};
+use crate::stack::Step as ApplyStep;
 use crate::worktree::Worktree;
 
 /// Which layer wins a collision between two versions of the same change.
@@ -71,6 +74,10 @@ pub struct Config {
     /// (`integrate::records_path`), the file the browser reads to mark builds, breakers and
     /// conflicts in its list.
     pub records_dir: Option<PathBuf>,
+    /// Commits to leave out, by the change each carries (its provenance source and direction, or
+    /// its own sha as a pick): the newest integrate's drops, which a merge takes as approved
+    /// (`merge::approved_drops`).
+    pub skip: HashSet<(String, Direction)>,
 }
 
 /// Why a commit was left out of a continued replay (the shared stack reason).
@@ -117,6 +124,8 @@ pub struct Plan {
     pub layers: Vec<Layer>,
     /// Changes in replay order.
     pub items: Vec<Item>,
+    /// Commits left out because `Config::skip` names them, as (short sha, subject, branch).
+    pub skipped: Vec<(String, String, String)>,
     /// Paths touched by changes from more than one layer, with those layers: where a conflict can
     /// land.
     pub overlaps: Vec<(String, Vec<String>)>,
@@ -131,6 +140,8 @@ pub enum Halt {
         files: Vec<String>,
         /// Earlier replayed items (indices) that touched any of `files`.
         partners: Vec<usize>,
+        /// The hunk-by-hunk examination of the failed apply, when it could be made.
+        exam: Option<crate::verdict::Examination>,
     },
     /// The replayed result does not build.
     Breaks {
@@ -168,6 +179,12 @@ pub struct Outcome {
     pub report: PathBuf,
     /// Items left out by a continued replay (index into `plan.items`), in the order dropped.
     pub dropped: Vec<(usize, DropReason)>,
+    /// Items whose pick conflicted but which the replay was found to carry already
+    /// (`verdict::examine`), with the examination; their step is `Empty`.
+    pub included: Vec<(usize, crate::verdict::Examination)>,
+    /// Items whose pick conflicted but which were applied anyway (`stack::Step::note`): a
+    /// recorded resolution, a whitespace-tolerant pick, or a reference tree's version.
+    pub resolved: Vec<(usize, String)>,
 }
 
 /// Branch prefix the export, integrate and keep-working flows write under.
@@ -179,7 +196,7 @@ const PREFIX: &str = crate::gate::ns::BRANCH_PREFIX;
 fn build_dropping_breakers(
     cfg: &Config,
     wt: &Worktree,
-    dir: &Path,
+    build_dir: &Path,
     logs: &Path,
     out: &mut Outcome,
     applied: &mut Vec<crate::stack::Applied>,
@@ -201,7 +218,7 @@ fn build_dropping_breakers(
     let build_at = |head: &str, probe: crate::stack::Probe| -> Result<(BuildOutcome, PathBuf)> {
         attempt += 1;
         let log = logs.join(format!("squish-{attempt}.log"));
-        let env = build::env(wt.path(), &base, head, dir);
+        let env = build::env(wt.path(), &base, head, build_dir);
         match probe {
             crate::stack::Probe::Whole { n } => {
                 println!(
@@ -221,7 +238,7 @@ fn build_dropping_breakers(
         drop(window);
         Ok((built, log))
     };
-    let (steps, dropped) = (&mut out.steps, &mut out.dropped);
+    let (steps, dropped, included) = (&mut out.steps, &mut out.dropped, &mut out.included);
     let items = &out.plan.items;
     let end = crate::stack::build_dropping_breakers(
         wt.path(),
@@ -234,7 +251,7 @@ fn build_dropping_breakers(
             let i = index[sha];
             match how {
                 crate::stack::Left::Dropped(reason) => {
-                    if matches!(reason, DropReason::Breaks { .. }) {
+                    if matches!(reason, DropReason::Breaks { .. } | DropReason::Known(_)) {
                         println!(
                             "squish: {} {} breaks the build; dropped",
                             items[i].short, items[i].subject
@@ -244,6 +261,10 @@ fn build_dropping_breakers(
                     dropped.push((i, reason));
                 }
                 crate::stack::Left::Empty => steps[i] = Step::Empty,
+                crate::stack::Left::Included(exam) => {
+                    steps[i] = Step::Empty;
+                    included.push((i, exam));
+                }
             }
             Ok(())
         },
@@ -264,17 +285,35 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
     let base = git::resolve(&cfg.repo, &cfg.base)
         .with_context(|| format!("resolving base {}", cfg.base))?;
     let names: Vec<String> = if cfg.branches.is_empty() {
+        // Squish combines batches (docs/verbs.md S1): results, the preview and the chain carry
+        // copies of batch commits, not choices of their own.
         git::branches_under(&cfg.repo, PREFIX)?
             .into_iter()
-            .filter(|b| *b != cfg.into)
+            .filter(|b| *b != cfg.into && crate::gate::ns::is_batch(b))
             .collect()
     } else {
         cfg.branches.clone()
     };
     if names.is_empty() {
-        bail!("no branches to squish: none given and no {PREFIX}* branches");
+        bail!("no branches to squish: none given and no {PREFIX}* batch branches");
     }
 
+    // Branches checked out in a work tree: the checked-out one is the base itself, and a
+    // continued run must not retire any of them (their HEADs would name a deleted branch).
+    let checked_out = git::checked_out_branches(&cfg.repo)?;
+    // A base ahead of the checked-out branch (the newest integrate result) carries copies of
+    // batch commits, possibly resolved another way than the batch's own copy: a commit whose
+    // source the base already carries in the same direction is not replayed again (a revert of a
+    // commit the base picked is a change of its own).
+    let head = git::head(&cfg.repo)?;
+    let carried: HashSet<(String, Direction)> = if head != base {
+        git::log_range(&cfg.repo, &format!("{head}..{base}"))?
+            .iter()
+            .filter_map(|c| crate::pending::provenance(&c.body))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut layers = Vec::new();
     for name in names {
         let tip = git::resolve(&cfg.repo, &name).with_context(|| format!("resolving {name}"))?;
@@ -283,6 +322,11 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
             commits: Vec::new(),
             excluded: None,
         };
+        if checked_out.contains(&crate::gate::ns::full(&name)) {
+            layer.excluded = Some("checked out (squished onto, not replayed)".into());
+            layers.push(layer);
+            continue;
+        }
         if git::merge_base(&cfg.repo, &base, &tip).is_err() {
             layer.excluded = Some("no history in common with the base".into());
             layers.push(layer);
@@ -299,7 +343,11 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
         }
         let mut commits = git::log_unmerged(&cfg.repo, &base, &tip)?;
         commits.reverse();
-        layer.commits = commits.into_iter().map(|c| c.commit.sha).collect();
+        layer.commits = commits
+            .into_iter()
+            .filter(|c| crate::pending::provenance(&c.body).is_none_or(|k| !carried.contains(&k)))
+            .map(|c| c.commit.sha)
+            .collect();
         layers.push(layer);
     }
 
@@ -309,6 +357,7 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
     }
 
     let mut items: Vec<Item> = Vec::new();
+    let mut skipped: Vec<(String, String, String)> = Vec::new();
     let mut by_sha: HashMap<String, usize> = HashMap::new();
     let mut by_source: HashMap<(String, bool), usize> = HashMap::new();
     let mut by_patch: HashMap<String, usize> = HashMap::new();
@@ -335,6 +384,12 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
             }
             let msg = git::message(&cfg.repo, sha)?;
             let source = crate::pending::provenance(&msg).map(|(s, d)| (s, d == Direction::Pick));
+            let key = crate::pending::change_of(&msg, sha);
+            if cfg.skip.contains(&key) {
+                let c = git::describe(&cfg.repo, sha)?;
+                skipped.push((c.short, c.subject, layer.branch.clone()));
+                continue;
+            }
             let pid = patch(sha)?;
             let found = source
                 .as_ref()
@@ -406,6 +461,7 @@ pub fn plan(cfg: &Config) -> Result<Plan> {
         order: cfg.order,
         layers,
         items,
+        skipped,
         overlaps,
     })
 }
@@ -418,9 +474,122 @@ pub fn run_dir(repo: &Path, into: &str) -> Result<PathBuf> {
         .join(into.replace('/', "_")))
 }
 
+/// The file in a squish run directory naming the commit its build compiled successfully.
+const BUILT_FILE: &str = "built";
+
+/// Whether any squish (or integrate) run recorded a green build of exactly `sha`.
+pub fn was_built(repo: &Path, sha: &str) -> bool {
+    let Ok(common) = git::common_dir(repo) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(common.join("benos-kernel-tool").join("squish")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| std::fs::read_to_string(e.path().join(BUILT_FILE)).is_ok_and(|t| t.trim() == sha))
+}
+
+/// The file in a squish run directory listing the batches the result combines, as
+/// `<branch> <tip>` lines.
+const BATCHES_FILE: &str = "batches";
+
+/// The batches `branch`'s squish combined, with the tips they had then; empty when not recorded.
+pub fn combined_batches(repo: &Path, branch: &str) -> Vec<(String, String)> {
+    let Ok(dir) = run_dir(repo, branch) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(dir.join(BATCHES_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(b, t)| (b.to_string(), t.trim().to_string()))
+        .collect()
+}
+
+/// Retire to the attic every live result other than `into` that `head` descends from.
+fn retire_superseded(repo: &Path, into: &str, head: &str) -> Result<()> {
+    let stamp = crate::export::stamped_dir(Path::new(""))
+        .to_string_lossy()
+        .into_owned();
+    for b in git::branches_under(repo, PREFIX)? {
+        if b == into || !crate::gate::ns::is_result(&b) {
+            continue;
+        }
+        let tip = git::resolve(repo, &b)?;
+        if !git::is_ancestor(repo, &tip, head)? {
+            continue;
+        }
+        match crate::gate::retire_branch(repo, &b, &stamp)? {
+            crate::gate::Outcome::Refused { reason, .. } => {
+                println!("squish: {b} kept: {reason}")
+            }
+            _ => println!(
+                "squish: {b} superseded, retired (kept as {})",
+                crate::gate::ns::attic(&b, &stamp)
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// The commit `branch`'s squish (or integrate) run built successfully, when it did: the shared
+/// build output (`shared_build_dir`) was last left holding that tree.
+pub fn built_head(repo: &Path, branch: &str) -> Option<String> {
+    let text = std::fs::read_to_string(run_dir(repo, branch).ok()?.join(BUILT_FILE)).ok()?;
+    let sha = text.trim();
+    (!sha.is_empty()).then(|| sha.to_string())
+}
+
+/// Where every squish (and every integrate started from the browser, which is one) checks out and
+/// builds: `squish/shared/worktree`, exported to the build as `$BKT_WORKTREE`, and
+/// `squish/shared` as `$BKT_RUNDIR`, so the build output (`$BKT_RUNDIR/out` for a build command
+/// that follows the documented contract) is one directory reused run after run. The paths never
+/// change, which Kbuild needs for an incremental build (it records absolute paths), so each run
+/// rebuilds only what its commits touch instead of the whole kernel, and the output exists once
+/// instead of once per branch. Each run's report, base and logs stay in its own directory
+/// (`run_dir`). The sweep does the same with `runs/shared` (`spine::shared_dir`).
+pub fn shared_build_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(git::common_dir(repo)?
+        .join("benos-kernel-tool")
+        .join("squish")
+        .join("shared"))
+}
+
+/// The shared work tree in `build_dir`, reset to `base` (kept, not removed, after the run). A
+/// run of another live process holding it is refused rather than reset under it.
+fn shared_worktree(repo: &Path, build_dir: &Path, base: &str) -> Result<Worktree> {
+    let path = build_dir.join("worktree");
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let me = std::process::id();
+    if let Some(other) = crate::active::list(repo)?
+        .into_iter()
+        .find(|a| a.pid != me && canon(&a.worktree) == canon(&path))
+    {
+        bail!(
+            "another squish or integrate (pid {}, {}) is building in {}; wait for it to end",
+            other.pid,
+            other.command,
+            path.display()
+        );
+    }
+    Worktree::keep(repo, &path, base)
+}
+
 /// Plan and replay; write the branch when the replay applies and (with a build command) builds.
 pub fn run(cfg: &Config) -> Result<Outcome> {
-    if git::resolve(&cfg.repo, &format!("refs/heads/{}", cfg.into)).is_ok() {
+    let preview = cfg.into == crate::gate::ns::PREVIEW;
+    if preview {
+        // The preview is moved on every squish (docs/verbs.md S8), but not from under a work
+        // tree that has it checked out.
+        let full = crate::gate::ns::full(&cfg.into);
+        if git::checked_out_branches(&cfg.repo)?.contains(&full) {
+            bail!(
+                "{} is checked out; check out another branch before squishing again",
+                cfg.into
+            );
+        }
+    } else if git::resolve(&cfg.repo, &format!("refs/heads/{}", cfg.into)).is_ok() {
         bail!(
             "branch {} already exists; squish writes a new branch only (delete it or pick another \
              name)",
@@ -445,13 +614,16 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
         branch: None,
         report,
         dropped: Vec::new(),
+        included: Vec::new(),
+        resolved: Vec::new(),
     };
     if out.plan.items.is_empty() {
         write_report(&out)?;
         return Ok(out);
     }
 
-    let wt = Worktree::create(&cfg.repo, &dir.join("worktree"), &out.plan.base)?;
+    let build_dir = shared_build_dir(&cfg.repo)?;
+    let wt = shared_worktree(&cfg.repo, &build_dir, &out.plan.base)?;
     let mut paths: Vec<Option<HashSet<String>>> = vec![None; out.plan.items.len()];
     // Items applied so far, with the head after each (continue mode rebuilds from these).
     let mut applied: Vec<crate::stack::Applied> = Vec::new();
@@ -481,14 +653,38 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
         );
         let msg = git::message(&cfg.repo, &item.sha)?;
         match crate::stack::apply(wt.path(), &mut applied, &item.sha, &msg)? {
-            StackStep::Committed => out.steps[i] = Step::Applied,
-            StackStep::Empty => out.steps[i] = Step::Empty,
-            StackStep::Conflict { files } if cfg.keep_going => {
-                println!("  conflicts ({} file(s)); dropped, continuing", files.len());
-                out.steps[i] = Step::Dropped;
-                out.dropped.push((i, DropReason::Conflict { files }));
+            ApplyStep::Committed => out.steps[i] = Step::Applied,
+            step @ (ApplyStep::Recorded | ApplyStep::Fuzzy { .. } | ApplyStep::Resolved { .. }) => {
+                let line = step.note().map(|(_, l)| l).unwrap_or_default();
+                println!("  {line}");
+                out.steps[i] = Step::Applied;
+                out.resolved.push((i, line));
             }
-            StackStep::Conflict { files } => {
+            ApplyStep::Empty => out.steps[i] = Step::Empty,
+            ApplyStep::Included(exam) => {
+                println!("  the replay already carries it: {}", exam.summary());
+                out.steps[i] = Step::Empty;
+                out.included.push((i, exam));
+            }
+            // A remembered break is dropped in either mode: building it again only rediscovers
+            // the same break.
+            ApplyStep::Known(entry) => {
+                println!(
+                    "  broke the build before on the same files ({}); dropped without building",
+                    entry.since()
+                );
+                out.steps[i] = Step::Dropped;
+                out.dropped.push((i, DropReason::Known(entry)));
+            }
+            ApplyStep::Conflict { files, exam } if cfg.keep_going => {
+                println!("  conflicts ({} file(s)); dropped, continuing", files.len());
+                if let Some(e) = &exam {
+                    println!("  {}", e.summary());
+                }
+                out.steps[i] = Step::Dropped;
+                out.dropped.push((i, DropReason::Conflict { files, exam }));
+            }
+            ApplyStep::Conflict { files, exam } => {
                 let wanted: HashSet<&str> = files.iter().map(String::as_str).collect();
                 let mut partners = Vec::new();
                 for j in 0..i {
@@ -510,6 +706,7 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
                     at: i,
                     files,
                     partners,
+                    exam,
                 });
                 break;
             }
@@ -521,12 +718,12 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
     }
 
     if cfg.keep_going && out.halt.is_none() && out.head.is_some() && cfg.build_cmd.is_some() {
-        build_dropping_breakers(cfg, &wt, &dir, &logs, &mut out, &mut applied)?;
+        build_dropping_breakers(cfg, &wt, &build_dir, &logs, &mut out, &mut applied)?;
     } else if out.halt.is_none() && out.head.is_some() {
         if let Some(cmd) = &cfg.build_cmd {
             println!("squish: building the result once…");
             let log = logs.join("squish.log");
-            let env = build::env(wt.path(), &out.plan.base, &head, &dir);
+            let env = build::env(wt.path(), &out.plan.base, &head, &build_dir);
             let cwd = cfg.build_dir.as_deref().unwrap_or(wt.path());
             let window = crate::progress::Window::start(&logs, "building squish".into(), 12);
             let built = build::run(cmd, cwd, &env, &log, cfg.timeout)?;
@@ -547,8 +744,34 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
     }
     if out.halt.is_none() {
         if let Some(head) = &out.head {
-            crate::gate::create_branch(&cfg.repo, &cfg.into, head, "squish")?.ok()?;
+            if preview {
+                crate::gate::place_branch(&cfg.repo, &cfg.into, head, "squish preview")?.ok()?;
+            } else {
+                crate::gate::create_branch(&cfg.repo, &cfg.into, head, "squish")?.ok()?;
+            }
             out.branch = Some(cfg.into.clone());
+            // The batches the result combines, with their tips, so a merge can tell whether
+            // anything was staged since (docs/verbs.md M1).
+            let batches: String = out
+                .plan
+                .layers
+                .iter()
+                .filter(|l| l.excluded.is_none())
+                .filter_map(|l| {
+                    git::resolve(&cfg.repo, &l.branch)
+                        .ok()
+                        .map(|t| format!("{} {t}\n", l.branch))
+                })
+                .collect();
+            std::fs::write(dir.join(BATCHES_FILE), batches)
+                .with_context(|| format!("writing {}", dir.join(BATCHES_FILE).display()))?;
+            // The commit the last build compiled, when it built: the shared build output then
+            // holds that tree, and a later sweep against it needs no baseline of its own
+            // (`built_head`).
+            if out.built {
+                std::fs::write(dir.join(BUILT_FILE), format!("{head}\n"))
+                    .with_context(|| format!("writing {}", dir.join(BUILT_FILE).display()))?;
+            }
         }
     }
     drop(wt);
@@ -556,27 +779,12 @@ pub fn run(cfg: &Config) -> Result<Outcome> {
     if let Some(dir) = &cfg.records_dir {
         write_records(cfg, &out, dir)?;
     }
-    // A continued run's result supersedes the branches it replayed: they are retired to the attic
-    // (refs/toboggan/attic/…, nothing deleted) so the next run replays the result and does not meet
-    // the commits dropped here again.
+    // A continued run (integrate) leaves the batches alone (docs/verbs.md I6) and retires the
+    // results it supersedes (I4): live results the new one descends from, so the attic keeps
+    // them and only the newest result stays a branch.
     if cfg.keep_going && out.branch.is_some() {
-        let stamp = crate::export::stamped_dir(Path::new(""))
-            .to_string_lossy()
-            .into_owned();
-        for layer in out.plan.layers.iter().filter(|l| l.excluded.is_none()) {
-            if layer.branch == cfg.into || !layer.branch.starts_with(PREFIX) {
-                continue;
-            }
-            match crate::gate::retire_branch(&cfg.repo, &layer.branch, &stamp)? {
-                crate::gate::Outcome::Refused { reason, .. } => {
-                    println!("squish: {} kept: {reason}", layer.branch)
-                }
-                _ => println!(
-                    "squish: {} retired (kept as {})",
-                    layer.branch,
-                    crate::gate::ns::attic(&layer.branch, &stamp)
-                ),
-            }
+        if let Some(head) = &out.head {
+            retire_superseded(&cfg.repo, &cfg.into, head)?;
         }
     }
     let n = out.plan.items.len();
@@ -638,6 +846,16 @@ pub fn render_plan(p: &Plan) -> String {
                     l.commits.len()
                 );
             }
+        }
+    }
+    if !p.skipped.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nleft out ({}): dropped by the newest integrate, approved:",
+            p.skipped.len()
+        );
+        for (short, subject, branch) in &p.skipped {
+            let _ = writeln!(s, "  {short} {subject}  ({branch})");
         }
     }
     let dupes: usize = p.items.iter().map(|i| i.copies.len()).sum();
@@ -715,7 +933,7 @@ pub fn render(o: &Outcome) -> String {
         for (i, why) in &o.dropped {
             let item = &o.plan.items[*i];
             match why {
-                DropReason::Conflict { files } => {
+                DropReason::Conflict { files, exam } => {
                     let _ = writeln!(
                         s,
                         "  {} {}  ({}): conflicts: {}",
@@ -724,8 +942,32 @@ pub fn render(o: &Outcome) -> String {
                         item.branch,
                         files.join(", ")
                     );
+                    for l in exam.iter().flat_map(|e| e.detail()) {
+                        let _ = writeln!(s, "      {l}");
+                    }
                 }
-                DropReason::Breaks { code, excerpt, log } => {
+                DropReason::Known(e) => {
+                    let _ = writeln!(
+                        s,
+                        "  {} {}  ({}): breaks the build (exit {}), not built: {}; log {}",
+                        item.short,
+                        item.subject,
+                        item.branch,
+                        e.code,
+                        e.since(),
+                        e.log
+                    );
+                    for l in e.excerpt.lines().chain(e.why.iter().map(String::as_str)) {
+                        let _ = writeln!(s, "      {l}");
+                    }
+                    let _ = writeln!(s, "      (BKT_RETRY_KNOWN=true builds it again)");
+                }
+                DropReason::Breaks {
+                    code,
+                    excerpt,
+                    log,
+                    why,
+                } => {
                     let _ = writeln!(
                         s,
                         "  {} {}  ({}): breaks the build (exit {code}); log {}",
@@ -734,10 +976,36 @@ pub fn render(o: &Outcome) -> String {
                         item.branch,
                         log.display()
                     );
-                    for l in excerpt.lines() {
+                    for l in excerpt.lines().chain(why.iter().map(String::as_str)) {
                         let _ = writeln!(s, "      {l}");
                     }
                 }
+            }
+        }
+    }
+    if !o.resolved.is_empty() {
+        let _ = writeln!(
+            s,
+            "\napplied although the plain pick conflicts ({}):",
+            o.resolved.len()
+        );
+        for (i, line) in &o.resolved {
+            let item = &o.plan.items[*i];
+            let _ = writeln!(s, "  {} {}  ({})", item.short, item.subject, item.branch);
+            let _ = writeln!(s, "      {line}");
+        }
+    }
+    if !o.included.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nalready carried ({}): the content is present, nothing replayed:",
+            o.included.len()
+        );
+        for (i, exam) in &o.included {
+            let item = &o.plan.items[*i];
+            let _ = writeln!(s, "  {} {}  ({})", item.short, item.subject, item.branch);
+            for l in exam.detail() {
+                let _ = writeln!(s, "      {l}");
             }
         }
     }
@@ -752,6 +1020,7 @@ pub fn render(o: &Outcome) -> String {
             at,
             files,
             partners,
+            exam,
         }) => {
             let item = &o.plan.items[*at];
             let _ = writeln!(
@@ -775,6 +1044,9 @@ pub fn render(o: &Outcome) -> String {
                     let p = &o.plan.items[j];
                     let _ = writeln!(s, "    {} {}  ({})", p.short, p.subject, p.branch);
                 }
+            }
+            for l in exam.iter().flat_map(|e| e.detail()) {
+                let _ = writeln!(s, "  {l}");
             }
             let _ = writeln!(
                 s,
@@ -822,11 +1094,29 @@ pub fn render(o: &Outcome) -> String {
                     crate::git::short(h)
                 );
             }
+            // Worded so that it does not read as "the base already has them": none of the dropped
+            // commits is in the result. When every drop is a remembered break, nothing was built,
+            // and the line says how to build them anyway.
             _ if !o.dropped.is_empty() => {
-                let _ = writeln!(
-                    s,
-                    "nothing left: every commit not already in the base was dropped (listed above)."
-                );
+                let known = o
+                    .dropped
+                    .iter()
+                    .all(|(_, r)| matches!(r, DropReason::Known(_)));
+                let _ = if known {
+                    writeln!(
+                        s,
+                        "nothing left: {} commit(s) dropped without building, each a remembered \
+                         break of the same code (listed above with why); change what the why \
+                         names, or rebuild with BKT_RETRY_KNOWN=true (browser: S, build breaks \
+                         again).",
+                        o.dropped.len()
+                    )
+                } else {
+                    writeln!(
+                        s,
+                        "nothing left: every commit was dropped (listed above); none is applied."
+                    )
+                };
             }
             _ => {
                 let _ = writeln!(s, "nothing to replay: the base already holds every change.");
@@ -850,21 +1140,7 @@ pub fn finish_event(o: &Outcome) {
         None => (E::Nothing, None),
     };
     let text = render(o);
-    let summary = text
-        .lines()
-        .find(|l| {
-            [
-                "OK:",
-                "HALTED",
-                "STOPPED",
-                "nothing to replay",
-                "nothing left",
-            ]
-            .iter()
-            .any(|p| l.starts_with(p))
-        })
-        .unwrap_or("squish finished")
-        .to_string();
+    let summary = verdict_line(&text).unwrap_or("squish finished").to_string();
     crate::events::finish(
         outcome,
         reason,
@@ -873,6 +1149,22 @@ pub fn finish_event(o: &Outcome) {
         o.head.as_deref(),
         Some(&o.report),
     );
+}
+
+/// The outcome line of a squish or integrate report (`OK: ...`, `HALTED ...`, `STOPPED ...`,
+/// `nothing to replay`, `nothing left`), if it has one.
+pub fn verdict_line(text: &str) -> Option<&str> {
+    text.lines().find(|l| {
+        [
+            "OK:",
+            "HALTED",
+            "STOPPED",
+            "nothing to replay",
+            "nothing left",
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))
+    })
 }
 
 fn write_report(o: &Outcome) -> Result<()> {

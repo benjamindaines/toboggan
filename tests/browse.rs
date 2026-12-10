@@ -54,6 +54,13 @@ fn typed(app: &mut App, text: &str) {
     key(app, KeyCode::Enter);
 }
 
+/// Type `text` without Enter.
+fn typed_raw(app: &mut App, text: &str) {
+    for c in text.chars() {
+        key(app, KeyCode::Char(c));
+    }
+}
+
 fn screen(app: &mut App) -> String {
     let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
@@ -219,26 +226,59 @@ fn marks_export_a_patch_series() {
     use toboggan::git::Direction;
     // Above the base: the CVE fix (swept as a conflict) marks as a pick; `r` turns it into a revert
     // and back off. The oldest upstream commit was swept as already applied: it is in the tree, so
-    // Space leaves it unmarked and names `r`, which marks it as a revert. The base itself is in the
-    // tree: `r` marks a revert there too.
+    // Space marks it as a revert. The base itself is in the tree: `r` marks a revert there too.
+    let idx = |app: &App, sha: &str| {
+        app.catalog()
+            .rows
+            .iter()
+            .position(|r| r.sha == sha)
+            .unwrap()
+    };
     key(app, KeyCode::Char('k'));
     key(app, KeyCode::Char('k'));
+    assert_eq!(selected(app), fx.conflict);
     key(app, KeyCode::Char(' '));
     assert_eq!(app.marks().get(&fx.conflict), Some(&Direction::Pick));
-    key(app, KeyCode::Char('k'));
+    // The cursor last moved up (k), so Space stepped up past the commit; j comes back down and
+    // turns the step direction down again.
+    assert_ne!(selected(app), fx.conflict, "Space steps on");
+    let above = selected(app);
+    key(app, KeyCode::Char('j'));
+    assert_eq!(selected(app), fx.conflict);
     key(app, KeyCode::Char('r'));
     assert_eq!(app.marks().get(&fx.conflict), Some(&Direction::Revert));
-    key(app, KeyCode::Char('k'));
+    assert_ne!(selected(app), above, "after j, r steps down");
+    // Space and r again keep the mark (each acts once); u unmarks and U undoes that. Selecting a
+    // row directly leaves the step direction as it was (down).
+    let back = |app: &mut App| {
+        let i = idx(app, &fx.conflict);
+        app.select_catalog_index(i);
+    };
+    back(app);
+    key(app, KeyCode::Char(' '));
+    assert_eq!(app.marks().get(&fx.conflict), Some(&Direction::Revert));
+    back(app);
     key(app, KeyCode::Char('r'));
+    assert_eq!(app.marks().get(&fx.conflict), Some(&Direction::Revert));
+    back(app);
+    key(app, KeyCode::Char('u'));
+    assert_eq!(app.marks().get(&fx.conflict), None);
+    key(app, KeyCode::Char('U'));
+    assert_eq!(app.marks().get(&fx.conflict), Some(&Direction::Revert));
+    assert_eq!(selected(app), fx.conflict, "U lands on the commit it undid");
+    key(app, KeyCode::Char('u'));
     assert_eq!(app.marks().get(&fx.conflict), None);
     let applied = app.current().unwrap().sha.clone();
+    // In the tree: Space marks it for revert, the change it does not have yet, and steps on.
     key(app, KeyCode::Char(' '));
-    assert_eq!(app.marks().get(&applied), None);
+    assert_eq!(app.marks().get(&applied), Some(&Direction::Revert));
     assert!(
-        app.status_text().contains("IN THE TREE"),
+        app.status_text().contains("marked to REVERT"),
         "{}",
         app.status_text()
     );
+    key(app, KeyCode::Char('k'));
+    assert_eq!(selected(app), applied);
     key(app, KeyCode::Char('r'));
     assert_eq!(app.marks().get(&applied), Some(&Direction::Revert));
     key(app, KeyCode::Char('b'));
@@ -269,8 +309,12 @@ fn marks_export_a_patch_series() {
     assert!(summary.contains(&applied[..7]), "{summary}");
     assert!(screen(app).contains("wrote 1 patch(es)"));
 
-    key(app, KeyCode::Char('U'));
-    assert!(app.marks().is_empty());
+    // U undoes one mark change at a time, back to none.
+    while !app.marks().is_empty() {
+        let n = app.marks().len();
+        key(app, KeyCode::Char('U'));
+        assert!(app.marks().len() < n, "U undid nothing");
+    }
 }
 
 #[test]
@@ -287,7 +331,15 @@ fn integrate_key_builds_the_marks_in_a_child() {
     assert!(!app.job_running());
     assert!(app.status_text().contains("BKT_BUILD_CMD"));
 
-    app.build_cmd = Some("echo '  CC      kernel/x.o'; echo '  LD      vmlinux'".into());
+    app.build_cmd = Some(
+        "mkdir -p \"$BKT_RUNDIR/out\"; echo '  CC      kernel/x.o'; echo '  LD      vmlinux'"
+            .into(),
+    );
+    // A sweep output from an earlier base: the integrate's build stands in for the new base's
+    // baseline, so the sweep that follows it skips its own.
+    let tool = fx._tmp.path().join("repo/.git/benos-kernel-tool");
+    std::fs::create_dir_all(tool.join("runs/shared/out")).unwrap();
+    let old_base = app.catalog().base.clone();
     key(app, KeyCode::Char('I'));
     app.run_pending();
     let start = std::time::Instant::now();
@@ -295,24 +347,54 @@ fn integrate_key_builds_the_marks_in_a_child() {
         assert!(start.elapsed().as_secs() < 60, "{:?}", app.job_output());
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        app.status_text().contains("OK"),
-        "{} {:?}",
-        app.status_text(),
-        app.job_output()
+    // A green integrate keeps working on its branch at once: no merge prompt, the base moves onto
+    // the branch and a sweep of the next commits starts against it.
+    let status = app.status_text().to_string();
+    assert!(status.contains("OK"), "{status} {:?}", app.job_output());
+    assert!(status.contains("sweeping the next"), "{status}");
+    assert!(status.contains("no baseline build"), "{status}");
+    assert!(!status.contains("M merge"), "{status}");
+    let new_base = app.catalog().base.clone();
+    assert_ne!(new_base, old_base);
+    let marker = tool.join(format!("runs/base-{}/baseline-ok", &new_base[..12]));
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        new_base,
+        "the integrate build stands in for the baseline"
     );
+    // The wait above covered the sweep too: it ran in the background, behind the integrate's
+    // view, which stays up with the integrate's report.
     let text = screen(app);
     assert!(text.contains("integrate toboggan/"), "{text}");
     assert!(text.contains("1 obj"), "{text}");
+    // V is the finishing step: its key is lit while the base carries unmerged integrated work.
+    assert!(app.finalize_pending());
 
     // Scroll keys stay in the finished view instead of leaving it.
     key(app, KeyCode::Char('j'));
     key(app, KeyCode::Char('k'));
     assert!(screen(app).contains("integrate toboggan/"));
+    // h opens the related popup with the view kept beside it (or says nothing is related).
+    key(app, KeyCode::Char('h'));
+    assert!(screen(app).contains("integrate toboggan/"));
+    if screen(app).contains("Around") {
+        key(app, KeyCode::Esc);
+    }
+    assert!(screen(app).contains("integrate toboggan/"));
 
-    // Esc closes the finished view.
+    // Esc closes the integrate's view and shows the sweep's report: no baseline build ran.
     key(app, KeyCode::Esc);
-    assert!(!screen(app).contains("integrate toboggan/"));
+    let text = screen(app);
+    assert!(!text.contains("integrate toboggan/"), "{text}");
+    assert!(text.contains("┌ sweep "), "{text}");
+    assert!(
+        !app.job_output().iter().any(|l| l.contains("[baseline]")),
+        "{:?}",
+        app.job_output()
+    );
+    // Esc again closes it.
+    key(app, KeyCode::Esc);
+    assert!(!screen(app).contains("┌ sweep "));
 }
 
 #[test]
@@ -708,14 +790,28 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
         app.status_text(),
         app.job_output()
     );
-    // The integrate page carries the overall bar; its progress lines stay out of the report.
-    let text = screen(&mut app);
-    assert!(text.contains("overall 3/3 commits settled"), "{text}");
-    assert!(!text.contains("[integrate "), "{text}");
+    // The integrate's report is kept: its progress lines stay out of it.
+    let report =
+        std::fs::read_to_string(repo.join(".git/benos-kernel-tool/integrate/browser/report.txt"))
+            .unwrap();
+    assert!(!report.contains("[integrate "), "{report}");
+    // A green integrate keeps working on its branch and sweeps the next commits behind its
+    // view (the wait above covers both). Esc closes the integrate's view and shows the sweep's
+    // report; Esc again closes that.
+    assert!(!app.job_running());
+    assert!(screen(&mut app).contains("integrate toboggan/"));
     key(&mut app, KeyCode::Esc);
-    key(&mut app, KeyCode::Char('U'));
+    let text = screen(&mut app);
+    assert!(text.contains("┌ sweep "), "{text}");
+    assert!(!text.contains("integrate toboggan/"), "{text}");
+    key(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains("┌ sweep "));
+    for _ in 0..10 {
+        key(&mut app, KeyCode::Char('U'));
+    }
+    assert!(app.marks().is_empty());
 
-    // The breaker carries the integrate report: `!` in the list, the outcome in the record pane,
+    // The breaker carries the integrate report: `△` in the list, the outcome in the record pane,
     // and its stack build log behind v.
     let text = screen(&mut app);
     assert!(text.contains("stack BREAKS"), "{text}");
@@ -732,11 +828,21 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
             .any(|l| l.contains("related") && l.contains("breaking fix")),
         "{text}"
     );
+    // Unmarked and not in the tree: the break is known but not in play (hollow triangle).
     assert!(
         text.lines()
-            .any(|l| l.contains(&format!("!{}", &breaker[..12])) || l.contains("! ")),
+            .any(|l| l.contains(&format!("△ {}", &breaker[..12]))),
         "{text}"
     );
+    // Marked again, the same break is in play (filled triangle).
+    key(&mut app, KeyCode::Char(' '));
+    let text = screen(&mut app);
+    assert!(
+        text.lines()
+            .any(|l| l.contains(&format!("▲ {}", &breaker[..12]))),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Char('U'));
     key(&mut app, KeyCode::Char('v'));
     assert!(
         screen(&mut app).contains("build log"),
@@ -744,13 +850,86 @@ fn integrate_drops_a_breaker_and_the_list_shows_each_outcome() {
         screen(&mut app)
     );
     key(&mut app, KeyCode::Char('h'));
-    // The integrate report is kept after the job view is gone and reopens with o.
+    // The integrate report is kept after the job view is gone: o shows what it says about the
+    // selected commit (found through the copy the integrate stacked for it).
+    assert_eq!(selected(&app), breaker);
     key(&mut app, KeyCode::Char('o'));
     let text = screen(&mut app);
-    assert!(text.contains("┌ report "), "{text}");
+    assert!(text.contains("reports on"), "{text}");
     assert!(text.contains("DROP  "), "{text}");
+    assert!(text.contains("breaking fix"), "{text}");
+    assert!(!text.contains("third fix"), "{text}");
     key(&mut app, KeyCode::Char('o'));
-    assert!(!screen(&mut app).contains("┌ report "));
+    assert!(!screen(&mut app).contains("reports on"));
+    // O lists every report; typing searches inside them; a report opened there returns to the
+    // picker, search kept.
+    key(&mut app, KeyCode::Char('O'));
+    let text = screen(&mut app);
+    assert!(text.contains("newest first"), "{text}");
+    assert!(text.contains("integrate"), "{text}");
+    typed_raw(&mut app, "breaking");
+    assert!(
+        screen(&mut app).contains("breaking_"),
+        "{}",
+        screen(&mut app)
+    );
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(text.contains("h again back to the reports"), "{text}");
+    // The first h hands the focus back to the list with the report kept; the second returns to
+    // the picker.
+    key(&mut app, KeyCode::Char('h'));
+    assert!(screen(&mut app).contains("h again back to the reports"));
+    assert!(!screen(&mut app).contains("newest first: breaking_"));
+    key(&mut app, KeyCode::Char('h'));
+    let t = screen(&mut app);
+    assert!(t.contains("newest first: breaking_"), "{t}");
+    typed_raw(&mut app, "zzz-nothing");
+    // Two reports: the integrate's and that of the sweep it started.
+    assert!(
+        screen(&mut app).contains("Reports 0/2"),
+        "{}",
+        screen(&mut app)
+    );
+    key(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains("newest first"));
+
+    // h at the left edge: the sections around the breaker. Its report is listed, the files are
+    // collapsed until Enter on their heading, and a report opened from it returns to it.
+    assert_eq!(selected(&app), breaker);
+    key(&mut app, KeyCode::Char('h'));
+    let text = screen(&mut app);
+    assert!(text.contains("Around"), "{text}");
+    assert!(text.contains("Reports that mention it"), "{text}");
+    assert!(text.contains("Files touched (1) Enter expands"), "{text}");
+    // The cursor starts on the first report (the first line that is not a heading); j past the
+    // reports (the integrate's and the sweep's) to the files.
+    for _ in 0..5 {
+        let text = screen(&mut app);
+        if text
+            .lines()
+            .any(|l| l.contains("▶") && l.contains("Files touched"))
+        {
+            break;
+        }
+        key(&mut app, KeyCode::Char('j'));
+    }
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(text.contains("Files touched (1) Enter collapses"), "{text}");
+    assert!(text.lines().any(|l| l.contains("  BREAK ")), "{text}");
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(text.contains("h again back to the popup"), "{text}");
+    key(&mut app, KeyCode::Char('h'));
+    assert!(!screen(&mut app).contains("Around"));
+    key(&mut app, KeyCode::Char('h'));
+    let text = screen(&mut app);
+    assert!(text.contains("Around"), "{text}");
+    assert!(text.contains("Enter collapses"), "{text}");
+    key(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains("Around"));
     let _ = (first, third);
 }
 
@@ -800,7 +979,7 @@ fn bottom_bar_wraps_to_two_rows_and_help_lists_every_key() {
     let text = screen(app);
     assert!(text.contains("List keys"), "{text}");
     assert!(
-        text.contains("the last integrate or sweep report"),
+        text.contains("what the saved reports say about the selected commit"),
         "{text}"
     );
     assert!(text.contains("unprocessed"), "{text}");
@@ -1226,7 +1405,7 @@ fn start_filter_opens_on_the_compiled_view() {
 }
 
 #[test]
-fn after_an_integrate_the_marks_change_and_integrate_runs_again_without_esc() {
+fn after_a_green_integrate_work_goes_on_from_its_result_without_esc() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -1274,27 +1453,39 @@ fn after_an_integrate_the_marks_change_and_integrate_runs_again_without_esc() {
         "{}",
         app.status_text()
     );
-    // The finished view is still open (no Esc): list keys must reach the list.
+    // A green integrate keeps working on its result: the base moves onto its branch (the two
+    // that built are in the tree now, the breaker is not), the marks are cleared, and the next
+    // commits are swept against the new base.
+    assert!(app.marks().is_empty());
+    assert!(app.catalog().rows[idx(app, &c1)].present());
+    assert!(app.catalog().rows[idx(app, &c3)].present());
+    assert!(!app.catalog().rows[idx(app, &c2)].present());
+    // The finished integrate's view is still open (no Esc): list keys reach the list, and I runs
+    // again.
     let i = idx(app, &c2);
     app.select_catalog_index(i);
     key(app, KeyCode::Char(' '));
     assert_eq!(
         app.marks().len(),
-        2,
-        "Space unmarks while the finished view is open"
+        1,
+        "Space marks while the finished view is open"
     );
+    app.select_catalog_index(i);
+    key(app, KeyCode::Char('u'));
+    assert!(
+        app.marks().is_empty(),
+        "u unmarks while the finished view is open"
+    );
+    key(app, KeyCode::Char('U'));
+    assert_eq!(app.marks().len(), 1);
     std::thread::sleep(std::time::Duration::from_millis(1100));
     key(app, KeyCode::Char('I'));
     app.run_pending();
     assert!(app.job_running(), "{}", app.status_text());
     wait(app);
-    // The second run replays the first result (the breaker is not met again: its branch was
-    // retired) and builds.
+    // Against the new base the breaker is all that is marked, and it is dropped again.
     let st = app.status_text();
-    assert!(
-        st.contains("OK: 2 commit(s)") && !st.contains("dropped"),
-        "{st}"
-    );
+    assert!(st.contains("dropped") || st.contains("break"), "{st}");
 }
 
 #[test]
@@ -1446,4 +1637,233 @@ fn key_hints_are_white_unless_unavailable() {
     // A build command makes the sweep available.
     app.build_cmd = Some("true".into());
     assert_eq!(colour_of(app, " S sweep "), Some(Color::White));
+}
+
+/// The line of `text` holding `needle`.
+fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in\n{text}"))
+}
+
+#[test]
+fn sweep_picker_lays_entries_out_in_columns_with_a_redo_checkbox() {
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    app.build_cmd = Some("true".into());
+    key(app, KeyCode::Char('S'));
+    let text = screen(app);
+    // The count and checkbox columns start at the same place on every entry, the long ones too.
+    let unproc = line_with(&text, "every unprocessed upstream commit");
+    let config = line_with(&text, "config changed");
+    let marked = line_with(&text, "marked picks");
+    assert_eq!(unproc.find("[ ] redo"), marked.find("[ ] redo"), "{text}");
+    // The config change has no checkbox; the redo entries carry a set one.
+    assert!(!config.contains("redo"), "{text}");
+    assert!(
+        line_with(&text, "build breaks again").contains("[x] redo"),
+        "{text}"
+    );
+    assert!(unproc.contains(" 1  [ ] redo"), "{unproc}");
+
+    // Space on the unprocessed entry sets its redo: every upstream commit, recorded or not.
+    for _ in 0..12 {
+        key(app, KeyCode::Char('k'));
+    }
+    for _ in 0..3 {
+        key(app, KeyCode::Char('j'));
+    }
+    key(app, KeyCode::Char(' '));
+    let text = screen(app);
+    let unproc = line_with(&text, "every unprocessed upstream commit");
+    assert!(unproc.contains(" 4  [x] redo"), "{unproc}");
+    // Space on an entry whose redo is fixed (redo all upstream) changes nothing.
+    key(app, KeyCode::Char('j'));
+    key(app, KeyCode::Char('j'));
+    key(app, KeyCode::Char(' '));
+    assert!(
+        app.status_text().contains("always classifies again"),
+        "{}",
+        app.status_text()
+    );
+    key(app, KeyCode::Char('k'));
+    key(app, KeyCode::Char('k'));
+    // The whole-list warning counts the redo set.
+    key(app, KeyCode::Enter);
+    assert!(
+        app.status_text().starts_with("4 commits"),
+        "{}",
+        app.status_text()
+    );
+    key(app, KeyCode::Char('n'));
+}
+
+#[test]
+fn build_breaks_again_retests_integrate_breaks_through_an_integrate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"], None);
+    git(&repo, &["config", "user.email", "t@example.com"], None);
+    git(&repo, &["config", "user.name", "test"], None);
+    git(&repo, &["config", "commit.gpgsign", "false"], None);
+    commit(&repo, "h.c", "1\n", "history one", "2024-01-01T00:00:00Z");
+    let tree = commit(&repo, "t.c", "1\n", "tree change", "2024-02-01T00:00:00Z");
+    let base = commit(&repo, "h.c", "2\n", "history two", "2024-03-01T00:00:00Z");
+    git(&repo, &["checkout", "-q", "-b", "upstream"], None);
+    commit(&repo, "u.c", "1\n", "upstream one", "2025-01-01T00:00:00Z");
+    git(&repo, &["checkout", "-q", "main"], None);
+
+    // An earlier integrate found the revert of `tree` breaking and remembered it.
+    let dir = repo.join(".git/benos-kernel-tool/integrate/browser");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = serde_json::json!({
+        "base": base, "commit": tree, "direction": "revert", "short": &tree[..12],
+        "subject": "tree change", "outcome": "breaks", "build_code": 2,
+        "remembered": "remembered break from 2026-12-09 16:19 UTC"
+    });
+    std::fs::write(dir.join("integrate.jsonl"), format!("{rec}\n")).unwrap();
+
+    let results = tmp.path().join("results.jsonl");
+    let cat = Catalog::open(&repo, &base, "upstream", Some(&results)).unwrap();
+    let mut app = App::new(cat, "t".into()).unwrap();
+    app.load_stack();
+    app.exe = env!("CARGO_BIN_EXE_toboggan").into();
+    app.patch_dir = tmp.path().join("patches");
+    let seen = tmp.path().join("retry-known");
+    app.build_cmd = Some(format!("echo \"$BKT_RETRY_KNOWN\" >> {}", seen.display()));
+
+    // Its record pane names the entry that builds it again.
+    let i = app
+        .catalog()
+        .rows
+        .iter()
+        .position(|r| r.sha == tree)
+        .unwrap();
+    app.select_catalog_index(i);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("remembered break from 2026-12-09 16:19 UTC; S 'bu"),
+        "{text}"
+    );
+
+    // No sweep break: the entry marks the revert and starts the integrate at once.
+    key(&mut app, KeyCode::Char('S'));
+    let text = screen(&mut app);
+    assert!(
+        line_with(&text, "build breaks again").contains(" 1  [x] redo"),
+        "{text}"
+    );
+    app.start_sweep(toboggan::browse::SweepScope::Breaks)
+        .unwrap();
+    assert_eq!(
+        app.marks().get(&tree),
+        Some(&toboggan::git::Direction::Revert)
+    );
+    app.run_pending();
+    assert!(app.job_running(), "{}", app.status_text());
+    let start = std::time::Instant::now();
+    while app.tick() {
+        assert!(start.elapsed().as_secs() < 60, "{:?}", app.job_output());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let seen = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert!(
+        seen.lines().any(|l| l == "true"),
+        "{seen:?} {:?}",
+        app.job_output()
+    );
+}
+
+#[test]
+fn a_held_space_is_one_undo_step_and_marks_tree_commits_for_revert() {
+    use toboggan::git::Direction;
+    let mut fx = fixture();
+    let app = &mut fx.app;
+    // From the base down into the tree history: three presses in a row, as key repeat sends them.
+    key(app, KeyCode::Char('b'));
+    for _ in 0..3 {
+        key(app, KeyCode::Char(' '));
+    }
+    assert_eq!(app.marks().len(), 3);
+    assert_eq!(app.marks().get(&fx.base), Some(&Direction::Revert));
+    // A separate press after a pause is its own step.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    key(app, KeyCode::Char('b'));
+    key(app, KeyCode::Char('k'));
+    key(app, KeyCode::Char(' '));
+    assert_eq!(app.marks().len(), 4);
+    key(app, KeyCode::Char('U'));
+    assert_eq!(app.marks().len(), 3);
+    // The run comes back as one step, and the cursor lands on its first commit.
+    key(app, KeyCode::Char('U'));
+    assert!(app.marks().is_empty(), "{:?}", app.marks());
+    assert_eq!(selected(app), fx.base);
+}
+
+#[test]
+fn h_lists_the_commits_a_diagnosis_names_and_shows_them_all_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"], None);
+    git(&repo, &["config", "user.email", "t@example.com"], None);
+    git(&repo, &["config", "user.name", "test"], None);
+    git(&repo, &["config", "commit.gpgsign", "false"], None);
+    let old = commit(&repo, "h.c", "1\n", "history one", "2024-01-01T00:00:00Z");
+    let tree = commit(&repo, "t.c", "1\n", "add helper", "2024-02-01T00:00:00Z");
+    let user = commit(&repo, "u.c", "1\n", "use helper", "2024-02-02T00:00:00Z");
+    let base = commit(&repo, "h.c", "2\n", "history two", "2024-03-01T00:00:00Z");
+    git(&repo, &["checkout", "-q", "-b", "upstream"], None);
+    let repair = commit(&repo, "t.c", "2\n", "repair helper", "2025-01-01T00:00:00Z");
+    commit(&repo, "x.c", "1\n", "unrelated", "2025-01-02T00:00:00Z");
+    git(&repo, &["checkout", "-q", "main"], None);
+
+    // The revert of `tree` broke the stack; the diagnosis names the user and the repair.
+    let dir = repo.join(".git/benos-kernel-tool/integrate/browser");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = serde_json::json!({
+        "base": base, "commit": tree, "direction": "revert", "short": &tree[..12],
+        "subject": "add helper", "outcome": "breaks", "build_code": 2,
+        "diagnosis": [
+            "removes helper, still used in 1 place(s):",
+            format!("  u.c:1  (from {} use helper)", &user[..12]),
+            "fix forward instead: upstream repairs the reverted commit in",
+            format!("  {} repair helper", &repair[..12]),
+        ]
+    });
+    std::fs::write(dir.join("integrate.jsonl"), format!("{rec}\n")).unwrap();
+
+    let results = tmp.path().join("results.jsonl");
+    let cat = Catalog::open(&repo, &base, "upstream", Some(&results)).unwrap();
+    let mut app = App::new(cat, "t".into()).unwrap();
+    app.load_stack();
+    let i = app
+        .catalog()
+        .rows
+        .iter()
+        .position(|r| r.sha == tree)
+        .unwrap();
+    app.select_catalog_index(i);
+    key(&mut app, KeyCode::Char('h'));
+    let text = screen(&mut app);
+    assert!(text.contains("Named by its integrate diagnosis"), "{text}");
+    assert!(text.contains("still uses what it removes"), "{text}");
+    assert!(text.contains("fix forward: pick instead"), "{text}");
+    assert!(text.contains("show all 3 in the list"), "{text}");
+
+    // The cursor opens on "show all": Enter leaves the three commits in the list, nothing else.
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(text.contains("related 3"), "{text}");
+    for (sha, shown) in [(&tree, true), (&user, true), (&repair, true), (&old, false)] {
+        assert_eq!(
+            text.contains(&sha[..12]),
+            shown,
+            "{} in\n{text}",
+            &sha[..12]
+        );
+    }
+    key(&mut app, KeyCode::Char('x'));
+    assert!(screen(&mut app).contains(&old[..12]));
 }

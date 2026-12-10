@@ -110,6 +110,7 @@ fn cfg(fx: &Fx, branches: &[&str], into: &str) -> Config {
         max_excerpt_lines: 10,
         keep_going: false,
         records_dir: None,
+        skip: Default::default(),
     }
 }
 
@@ -192,8 +193,14 @@ fn conflict_halts_and_names_the_earlier_commit() {
             at,
             files,
             partners,
+            exam,
         }) => {
             assert_eq!(out.plan.items[*at].subject, "local b");
+            // The examination ran and found a genuine conflict.
+            assert_eq!(
+                exam.as_ref().map(|e| e.verdict),
+                Some(toboggan::verdict::Verdict::Conflict)
+            );
             assert_eq!(files, &vec!["b.c".to_string()]);
             assert_eq!(partners.len(), 1);
             assert_eq!(out.plan.items[partners[0]].subject, "fix 1");
@@ -270,13 +277,128 @@ fn continue_drops_the_conflict_and_the_breaker_and_writes_the_rest() {
         report.contains("2 dropped") && report.contains("breaks the build"),
         "{report}"
     );
-    // The sources are retired to the attic (kept, not deleted); the result supersedes them.
+    // docs/verbs.md I6: the batches stay live branches; nothing goes to the attic.
     for b in ["toboggan/a", "toboggan/d", "toboggan/e"] {
         assert!(
-            git(&fx.repo, &["branch", "--list", b]).is_empty(),
-            "{b} still a branch"
+            !git(&fx.repo, &["branch", "--list", b]).is_empty(),
+            "{b} was retired"
         );
     }
+    assert!(git(&fx.repo, &["for-each-ref", "refs/toboggan/attic/"]).is_empty());
+    // A second run over what is pending now (the result) meets neither dropped commit again.
+    let mut c2 = cfg(&fx, &["w"], "w2");
+    c2.keep_going = true;
+    c2.build_cmd = Some("test ! -e BREAK".into());
+    let again = squish::run(&c2).unwrap();
+    assert!(again.dropped.is_empty(), "{}", squish::render(&again));
+    assert_eq!(again.branch.as_deref(), Some("w2"));
+}
+
+#[test]
+fn continue_keeps_the_checked_out_tool_branch() {
+    let fx = fixture();
+    // The checked-out branch is itself a tool branch; it is the base, so it is not a layer and
+    // is never retired (deleting it would leave HEAD on a branch that does not exist).
+    git(&fx.repo, &["checkout", "-q", "toboggan/a"]);
+    let mut c = cfg(&fx, &[], "toboggan/squish-x");
+    c.keep_going = true;
+    let out = squish::run(&c).unwrap();
+    assert!(out.halt.is_none(), "{}", squish::render(&out));
+    assert_eq!(
+        git(&fx.repo, &["symbolic-ref", "HEAD"]),
+        "refs/heads/toboggan/a"
+    );
+    git(&fx.repo, &["rev-parse", "--verify", "HEAD^{commit}"]);
+    let base = out
+        .plan
+        .layers
+        .iter()
+        .find(|l| l.branch == "toboggan/a")
+        .unwrap();
+    assert!(
+        base.excluded.is_some(),
+        "the checked-out branch is excluded"
+    );
+    // A second run from the same HEAD resolves its base.
+    let mut c2 = cfg(&fx, &[], "toboggan/squish-y");
+    c2.keep_going = true;
+    squish::plan(&c2).unwrap();
+}
+
+#[test]
+fn deleted_checked_out_tool_branch_is_restored_from_the_attic() {
+    let fx = fixture();
+    // The state a retired checked-out branch left behind: HEAD on a deleted tool branch whose
+    // tip is kept in the attic. The next lookup of HEAD recreates the branch there.
+    let tip = git(&fx.repo, &["rev-parse", "toboggan/a"]);
+    git(&fx.repo, &["checkout", "-q", "toboggan/a"]);
+    git(
+        &fx.repo,
+        &["update-ref", "refs/toboggan/attic/a-20261208-1", &tip],
+    );
+    git(&fx.repo, &["update-ref", "-d", "refs/heads/toboggan/a"]);
+    let plan = squish::plan(&cfg(&fx, &[], "w")).unwrap();
+    assert_eq!(plan.base, tip);
+    assert_eq!(git(&fx.repo, &["rev-parse", "toboggan/a"]), tip);
+}
+
+#[test]
+fn deleted_checked_out_tool_branch_without_attic_uses_the_head_reflog() {
+    let fx = fixture();
+    let tip = git(&fx.repo, &["rev-parse", "toboggan/b"]);
+    git(&fx.repo, &["checkout", "-q", "toboggan/b"]);
+    git(&fx.repo, &["update-ref", "-d", "refs/heads/toboggan/b"]);
+    let plan = squish::plan(&cfg(&fx, &[], "w")).unwrap();
+    assert_eq!(plan.base, tip);
+}
+
+#[test]
+fn unborn_user_branch_is_explained_not_repaired() {
+    let fx = fixture();
+    // An orphan checkout outside toboggan/ is left alone; the error names the branch.
+    git(&fx.repo, &["checkout", "-q", "--orphan", "fresh"]);
+    let err = format!("{:#}", squish::plan(&cfg(&fx, &[], "w")).unwrap_err());
+    assert!(err.contains("HEAD is on branch fresh"), "{err}");
+    assert!(err.contains("does not exist"), "{err}");
+}
+
+#[test]
+fn continue_keeps_the_integrated_chain() {
+    let fx = fixture();
+    // toboggan/integrated is not a batch: by default only batches are layers (S1), and neither
+    // the chain nor a batch is retired (I6).
+    git(&fx.repo, &["branch", "toboggan/integrated", "toboggan/a"]);
+    let mut c = cfg(&fx, &[], "toboggan/squish-x");
+    c.keep_going = true;
+    let out = squish::run(&c).unwrap();
+    assert!(out.halt.is_none(), "{}", squish::render(&out));
+    let layers: Vec<&str> = out.plan.layers.iter().map(|l| l.branch.as_str()).collect();
+    assert_eq!(layers, ["toboggan/a", "toboggan/b"]);
+    assert!(!git(&fx.repo, &["branch", "--list", "toboggan/integrated"]).is_empty());
+    assert!(!git(&fx.repo, &["branch", "--list", "toboggan/a"]).is_empty());
+}
+
+/// docs/verbs.md I3, I4: integrate builds on the newest result, and retires the results it
+/// supersedes (those the new one descends from); batches and unrelated results stay.
+#[test]
+fn integrate_builds_on_the_last_result_and_retires_what_it_supersedes() {
+    let fx = fixture();
+    let mut c = cfg(&fx, &["toboggan/a"], "toboggan/squish-1");
+    c.keep_going = true;
+    squish::run(&c).unwrap();
+    // An unrelated result, not on the line the next integrate builds.
+    git(&fx.repo, &["branch", "toboggan/squish-other", &fx.base]);
+    commit_on(&fx.repo, "toboggan/squish-other", "z.c", "z\n", "elsewhere");
+    let mut c = cfg(&fx, &[], "toboggan/squish-2");
+    c.base = "toboggan/squish-1".into();
+    c.keep_going = true;
+    let out = squish::run(&c).unwrap();
+    assert!(out.halt.is_none(), "{}", squish::render(&out));
+    // Only toboggan/b's u2 is new: u0 and u1 are in the base already (as copies).
+    assert_eq!(out.plan.items.len(), 1, "{}", squish::render(&out));
+    assert!(git(&fx.repo, &["branch", "--list", "toboggan/squish-1"]).is_empty());
+    assert!(!git(&fx.repo, &["branch", "--list", "toboggan/squish-other"]).is_empty());
+    assert!(!git(&fx.repo, &["branch", "--list", "toboggan/a"]).is_empty());
     let attic = git(
         &fx.repo,
         &[
@@ -285,12 +407,96 @@ fn continue_drops_the_conflict_and_the_breaker_and_writes_the_rest() {
             "refs/toboggan/attic/",
         ],
     );
-    assert_eq!(attic.lines().count(), 3, "{attic}");
-    // A second run over what is pending now (the result) meets neither dropped commit again.
-    let mut c2 = cfg(&fx, &["w"], "w2");
-    c2.keep_going = true;
-    c2.build_cmd = Some("test ! -e BREAK".into());
-    let again = squish::run(&c2).unwrap();
-    assert!(again.dropped.is_empty(), "{}", squish::render(&again));
-    assert_eq!(again.branch.as_deref(), Some("w2"));
+    assert!(attic.contains("refs/toboggan/attic/squish-1-"), "{attic}");
+}
+
+/// docs/verbs.md M2: the commits the newest integrate dropped are left out when asked, and the
+/// report names them.
+#[test]
+fn skipped_commits_are_left_out_and_reported() {
+    let fx = fixture();
+    let mut c = cfg(&fx, &["toboggan/a"], "w");
+    c.skip = [(fx.u[1].clone(), Direction::Pick)].into();
+    let out = squish::run(&c).unwrap();
+    assert!(out.halt.is_none(), "{}", squish::render(&out));
+    assert_eq!(out.plan.items.len(), 1);
+    let report = squish::render(&out);
+    assert!(
+        report.contains("left out (1)") && report.contains("fix 1"),
+        "{report}"
+    );
+    let log = git(
+        &fx.repo,
+        &["log", "--format=%s", &format!("{}..w", fx.base)],
+    );
+    assert!(!log.contains("fix 1") && log.contains("fix 0"), "{log}");
+}
+
+/// docs/verbs.md S8: the preview is moved on every squish instead of refused as existing.
+#[test]
+fn the_preview_is_moved_on_every_squish() {
+    let fx = fixture();
+    let c = cfg(&fx, &["toboggan/a"], toboggan::gate::ns::PREVIEW);
+    squish::run(&c).unwrap();
+    let first = git(&fx.repo, &["rev-parse", toboggan::gate::ns::PREVIEW]);
+    let c = cfg(
+        &fx,
+        &["toboggan/a", "toboggan/b"],
+        toboggan::gate::ns::PREVIEW,
+    );
+    let out = squish::run(&c).unwrap();
+    assert!(out.halt.is_none(), "{}", squish::render(&out));
+    assert_ne!(
+        git(&fx.repo, &["rev-parse", toboggan::gate::ns::PREVIEW]),
+        first
+    );
+    // A result branch of the same kind is still refused when it exists.
+    let c = cfg(&fx, &["toboggan/a"], "toboggan/squish-1");
+    squish::run(&c).unwrap();
+    assert!(squish::run(&c).is_err());
+}
+
+/// Commit `file` on `branch` without leaving the checked-out branch.
+fn commit_on(repo: &Path, branch: &str, file: &str, body: &str, msg: &str) {
+    let here = git(repo, &["symbolic-ref", "--short", "HEAD"]);
+    git(repo, &["checkout", "-q", branch]);
+    commit(repo, file, body, msg);
+    git(repo, &["checkout", "-q", &here]);
+}
+
+/// A batch reverting a commit the newest result carries is replayed on that result: the result
+/// carries the pick of the change, not its revert (docs/verbs.md S1, "carried" is per direction).
+#[test]
+fn a_revert_of_a_commit_the_result_carries_is_replayed() {
+    let fx = fixture();
+    let mut c = cfg(&fx, &["toboggan/a"], "toboggan/squish-1");
+    c.keep_going = true;
+    squish::run(&c).unwrap();
+    // A batch on the result taking u0 out again.
+    let cfg_r = export::Config {
+        repo: fx.repo.clone(),
+        base: "toboggan/squish-1".into(),
+        items: vec![Item {
+            sha: fx.u[0].clone(),
+            direction: Direction::Revert,
+            note: None,
+        }],
+        out_dir: fx.tmp.path().join("r"),
+        independent: false,
+        cves: None,
+        branch: Some("toboggan/r".into()),
+    };
+    let e = export::run(&cfg_r).unwrap();
+    assert_eq!(e.written(), 1);
+    let first = git(&fx.repo, &["rev-parse", "toboggan/squish-1"]);
+    let mut c = cfg(&fx, &["toboggan/r"], "toboggan/squish-2");
+    c.base = "toboggan/squish-1".into();
+    c.keep_going = true;
+    let out = squish::run(&c).unwrap();
+    assert_eq!(out.plan.items.len(), 1, "{}", squish::render(&out));
+    let log = git(
+        &fx.repo,
+        &["log", "--format=%s", &format!("{first}..toboggan/squish-2")],
+    );
+    assert!(log.contains("Revert \"fix 0\""), "{log}");
 }

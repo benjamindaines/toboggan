@@ -85,6 +85,10 @@ pub struct Record {
     /// The commit message carries a `Cc: stable` trailer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cc_stable: bool,
+    /// For a pick that conflicted: the hunk-by-hunk examination (`verdict::examine`). A record
+    /// whose examination found the change carried has status `already_applied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Examination>,
 }
 
 /// Append one record as a JSON line.

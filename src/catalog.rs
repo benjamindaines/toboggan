@@ -881,24 +881,41 @@ impl Catalog {
         )
     }
 
-    /// Apply a survey: upstream rows the tree carries under another sha (patch-id match) count as
-    /// in the tree, unless a commit in the base says otherwise; CVE hits deeper in history join the
-    /// census. Returns how many upstream rows were newly marked as in the tree.
+    /// Apply a survey: upstream rows the tree carries under another sha (patch-id match, or another
+    /// copy of the same mainline commit) count as in the tree, unless a commit in the base says
+    /// otherwise; CVE hits deeper in history join the census. Returns how many upstream rows were
+    /// newly marked as in the tree.
     pub fn apply_survey(&mut self, survey: crate::survey::Survey) -> usize {
         let mut marked = 0;
         for row in self.rows[..self.base_index].iter_mut() {
-            if row.in_tree.is_none() && survey.equivalent.contains(&row.sha) {
+            let carried =
+                survey.equivalent.contains(&row.sha) || survey.carried_as.contains_key(&row.sha);
+            if row.in_tree.is_none() && carried {
                 row.in_tree = Some(true);
                 marked += 1;
             }
         }
-        for sha in &survey.equivalent {
+        for sha in survey.equivalent.iter().chain(survey.carried_as.keys()) {
             self.tree_marks.entry(sha.clone()).or_insert(true);
         }
         self.survey = Some(survey);
         self.in_base.clear();
         self.rebuild_census();
         marked
+    }
+
+    /// The subject of a loaded row, by sha.
+    pub fn subject_of(&self, sha: &str) -> Option<String> {
+        self.rows
+            .iter()
+            .find(|r| r.sha == sha)
+            .map(|r| r.subject.clone())
+    }
+
+    /// The tree's copy of upstream commit `sha` found by mainline origin (`Survey::carried_as`):
+    /// (tree commit, mainline sha).
+    pub fn carried_as(&self, sha: &str) -> Option<&(String, String)> {
+        self.survey.as_ref()?.carried_as.get(sha)
     }
 
     /// The survey applied, if any.
@@ -1257,14 +1274,18 @@ impl Catalog {
         }
         let reader = self.history.as_mut().expect("history reader set above");
         let mut added = 0;
-        let mut line = String::new();
+        // Bytes, not `String`: commit subjects in old history may carry non-UTF-8 bytes (commits
+        // recorded without an encoding header, e.g. Latin-1). `read_line` rejects the whole read
+        // on such a line; a lossy decode keeps the row with U+FFFD in place of the bad bytes.
+        let mut buf: Vec<u8> = Vec::new();
         while added < want {
-            line.clear();
-            if reader.lines.read_line(&mut line)? == 0 {
+            buf.clear();
+            if reader.lines.read_until(b'\n', &mut buf)? == 0 {
                 self.history_done = true;
                 self.history = None;
                 break;
             }
+            let line = String::from_utf8_lossy(&buf);
             if let Some(mut row) = parse_line(line.trim_end_matches('\n'), Side::History) {
                 row.in_tree = self.tree_marks.get(&row.sha).copied();
                 self.rows.push(row);

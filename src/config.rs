@@ -104,6 +104,8 @@ pub mod key {
     pub const CORES: &str = "BKT_CORES";
     /// Cores for the background secure worker.
     pub const BG_CORES: &str = "BKT_BG_CORES";
+    /// Scheduling niceness of the background secure worker's builds.
+    pub const BG_NICE: &str = "BKT_BG_NICE";
     pub const DISK_MIN: &str = "BKT_DISK_MIN";
     pub const NO_FIRST_SCAN: &str = "BKT_NO_FIRST_SCAN";
     pub const VULNS_PULL: &str = "BKT_VULNS_PULL";
@@ -115,6 +117,10 @@ pub mod key {
     pub const CANDIDATES: &str = "BKT_CANDIDATES";
     /// Failed background builds in a row after which the worker stops building until the base moves.
     pub const FAIL_STREAK: &str = "BKT_FAIL_STREAK";
+    /// Build stacked commits again even when a break is remembered for them.
+    pub const RETRY_KNOWN: &str = "BKT_RETRY_KNOWN";
+    /// Related trees consulted for how they carry a commit that conflicts.
+    pub const REFERENCE: &str = "BKT_REFERENCE";
     /// Where a command writes its JSON event stream: `-`, `fd:N` or a path (see `events.rs`).
     pub const EVENTS: &str = "BKT_EVENTS";
     /// Also exported to the build command: the work tree being built.
@@ -163,6 +169,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "cores for the background secure worker (--bg-cores; default all)",
     ),
     (
+        key::BG_NICE,
+        "niceness of the worker's builds, 0 (default, as docker) to 19 (yields to all)",
+    ),
+    (
         key::DISK_MIN,
         "free disk space (e.g. 20G) at or below which the worker waits (--disk-min)",
     ),
@@ -190,6 +200,14 @@ pub const SETTINGS: &[(&str, &str)] = &[
     (
         key::FAIL_STREAK,
         "background builds failing in a row before the worker stops building (default 5)",
+    ),
+    (
+        key::REFERENCE,
+        "reference trees, space-separated name=<ref> or name=<url>#<branch> (see `refs`)",
+    ),
+    (
+        key::RETRY_KNOWN,
+        "true: build commits again although a break is remembered for them (default false)",
     ),
     (key::EVENTS, "JSON event stream: - (stdout), fd:N or a path"),
 ];
@@ -244,6 +262,9 @@ pub mod default {
     pub const BATCH: usize = 25;
     pub const CANDIDATES: usize = 50;
     pub const FAIL_STREAK: usize = 5;
+    /// Niceness of the worker's builds: 0, the class of ordinary processes and of containers
+    /// started by docker, so a short-lived runner shares the cores instead of starving the build.
+    pub const BG_NICE: i32 = 0;
 }
 
 /// Copy the settings file into the environment beneath any variable already set, and drop empty
@@ -407,6 +428,75 @@ pub fn fail_streak() -> usize {
     count(key::FAIL_STREAK, default::FAIL_STREAK)
 }
 
+/// The editor for hand resolution (`toboggan resolve`, `X`): `$VISUAL`, `$EDITOR`, else `vi`.
+pub fn editor() -> String {
+    std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string())
+}
+
+/// One reference tree (`BKT_REFERENCE`): a branch of the repository itself, or a branch of
+/// another repository that `toboggan refs --fetch` copies into the reference cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub name: String,
+    /// The repository to fetch from; `None` for a ref of the kernel repository itself.
+    pub url: Option<String>,
+    /// The branch (remote) or ref (local).
+    pub branch: String,
+}
+
+/// The reference trees configured in `BKT_REFERENCE`.
+pub fn references() -> Vec<Reference> {
+    parse_references(get(key::REFERENCE).as_deref().unwrap_or(""))
+}
+
+/// Parse `name=<ref>` and `name=<url>#<branch>` entries separated by whitespace, `,` or `;`.
+/// Entries without a name or a branch are skipped.
+pub fn parse_references(v: &str) -> Vec<Reference> {
+    v.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter_map(|e| {
+            let (name, spec) = e.split_once('=')?;
+            let (url, branch) = match spec.rsplit_once('#') {
+                Some((u, b)) => (Some(u.to_string()), b.to_string()),
+                None => (None, spec.to_string()),
+            };
+            (!name.is_empty() && !branch.is_empty() && url.as_deref() != Some("")).then(|| {
+                Reference {
+                    name: name.to_string(),
+                    url,
+                    branch,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Whether remembered build breaks are ignored (`BKT_RETRY_KNOWN`): `true`, `yes`, `on` or `1`.
+pub fn retry_known() -> bool {
+    get(key::RETRY_KNOWN).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Niceness of the background worker's builds (`BKT_BG_NICE`), within -20..=19; an unset,
+/// unparsable or out-of-range value gives `default::BG_NICE`. A negative value needs
+/// `CAP_SYS_NICE`; without it `nice` warns and runs the build at the caller's niceness.
+pub fn bg_nice() -> i32 {
+    parse_nice(get(key::BG_NICE).as_deref())
+}
+
+fn parse_nice(v: Option<&str>) -> i32 {
+    v.and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|n| (-20..=19).contains(n))
+        .unwrap_or(default::BG_NICE)
+}
+
 /// The web link for upstream commit `sha` (`BKT_UPSTREAM_URL`, `{sha}` substituted).
 pub fn upstream_url(sha: &str) -> String {
     get(key::UPSTREAM_URL)
@@ -543,6 +633,16 @@ mod tests {
                 assert!(help.contains(name), "{name} missing from env_help()");
             }
         }
+    }
+
+    #[test]
+    fn nice_parses_within_range() {
+        assert_eq!(parse_nice(None), default::BG_NICE);
+        assert_eq!(parse_nice(Some("19")), 19);
+        assert_eq!(parse_nice(Some(" 5 ")), 5);
+        assert_eq!(parse_nice(Some("-3")), -3);
+        assert_eq!(parse_nice(Some("20")), default::BG_NICE);
+        assert_eq!(parse_nice(Some("low")), default::BG_NICE);
     }
 
     #[test]

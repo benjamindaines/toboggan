@@ -25,22 +25,25 @@ conflict.
 
 1. Your marks, at most `BKT_BATCH` (25), oldest upstream first, are exported as a side branch. Any
    more stay marked for the next batch.
-2. Every pending `toboggan/*` branch, that one included, is replayed onto the checked-out branch
-   with `squish --continue`, and built:
+2. Every batch (`toboggan/*` exports; not results, the preview or the chain), that one
+   included, is replayed with `squish --continue` onto the newest built result when the checked-out
+   branch is an ancestor of it (the base the last `I` advanced to), else onto the checked-out
+   branch; commits whose source the base already carries are not replayed again. The result is
+   built:
    - a commit that conflicts is dropped;
    - a breaker is found by bisection and dropped (`stack::build_dropping_breakers`, the same
      code the `integrate` command uses);
    - the rest is rebuilt.
-3. On success the result is written as `toboggan/squish-<stamp>`, and the branches it replayed are
-   retired to `refs/toboggan/attic/` (kept, not deleted). The result supersedes them, so the next
-   batch does not meet a dropped commit again.
-4. The finished view stays up with its report scrollable (`j`/`k`) until `Esc`; list keys still
-   work beside it. The list marks each commit's outcome (`!` and stack BREAKS for a breaker,
-   stack ok for one in the result), and the report (under `o`) lists every drop with its reason.
-5. `M` merges the result into your branch. `K` keeps working on it.
+3. On success the result is written as `toboggan/squish-<stamp>`; the results it supersedes (those
+   it descends from) are retired to `refs/toboggan/attic/`. The batches stay live until a merge
+   holds them ([verbs.md](verbs.md) I4, I6).
+4. The base moves onto the result and the next sweep starts in the background; the finished view
+   stays up with its report scrollable (`j`/`k`) until `Esc`. The list marks each commit's outcome,
+   and the report (under `o`) lists every drop with its reason.
+5. `M` merges the newest result into your branch when it holds every batch, else integrates
+   strictly first ([verbs.md](verbs.md) M1, M2).
 
-A batch therefore always reflects everything queued, built on the real branch, never stacked on an
-older attempt.
+The contract for `I`, `B` and `M` is [verbs.md](verbs.md).
 
 ## Worker
 
@@ -72,3 +75,8 @@ the chain carried old attempts forward. Three things went wrong with that:
   next base move.
 
 The chain is still there behind `--chain`.
+
+2026-12-10 (issue #33): integrate builds on the newest result again (Ben's definition: integrate
+advances the base and builds against it next round), and keeps the batches live. The two problems
+above that came from stacking are covered differently now: commits whose source the base already
+carries are filtered out of the replay, and continue mode records every conflict and breaker.

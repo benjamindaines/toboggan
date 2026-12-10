@@ -58,14 +58,33 @@ enum Command {
     /// does not hold yet, as a candidate list: `run --candidates <file> --redo` sweeps them again,
     /// `export --list <file>` rebuilds the stack (reverts included).
     Pending(PendingArgs),
+    /// The state of the work: what the checked-out branch carries since --base, the toboggan/*
+    /// branches waiting to be merged (unmerged commits, whether they were built on HEAD, their last
+    /// outcome), the attic, the newest reports and free disk. The browser shows the same with V.
+    Overview(OverviewArgs),
     /// Flatten several side branches (by default every toboggan/* branch) into one new branch on
     /// the base: every distinct commit replayed once, in each branch's own order, branch by branch.
     /// Halts with a report at the first conflict or build failure; writes only a new branch.
     Squish(SquishArgs),
-    /// Merge a tested side branch (an export or integrate branch) into the checked-out branch with
-    /// `git merge --no-ff`, keeping each commit's author and message. Refuses a detached HEAD, an
-    /// operation in progress, and uncommitted changes to tracked files; never pushes.
+    /// Merge a built result into the checked-out branch as a merge commit, keeping each commit's
+    /// author and message (docs/verbs.md, Merge). Refuses a tree no build has passed unless
+    /// --untested, a detached HEAD and an operation in progress; carries uncommitted edits over;
+    /// retires what the checked-out branch then holds; never pushes.
     Merge(MergeArgs),
+    /// Explain why a commit does not cherry-pick: each hunk checked on its own as present, moved,
+    /// applying or conflicting, the tree commit that last changed each conflicting hunk's lines,
+    /// and the verdict (included, partly carried, superseded, conflict). Read-only.
+    Verdict(VerdictArgs),
+    /// Reference trees (BKT_REFERENCE): list them with their tips, fetch the ones that name a URL
+    /// (--fetch, into a cache that borrows the kernel's objects), and show what each tree did with
+    /// the given commits: carried verbatim, carried changed, or reverted.
+    Refs(RefsArgs),
+    /// Resolve a conflicting commit once, by hand: apply it onto the base in a work tree of its own
+    /// as a sweep would (recorded resolutions, reference trees); when that leaves a conflict, open
+    /// the resolve screen on it (keep A, take B, graft, trim lines; E for $VISUAL/$EDITOR), and
+    /// record the result with rerere. Every later sweep, integrate and squish then applies it
+    /// wherever the same conflict appears. --forget drops the recorded resolution.
+    Resolve(ResolveArgs),
     /// Exit 0 when nothing toboggan is running in the repository holds state that a reset, clean or
     /// checkout of it could destroy; otherwise list the running jobs and exit 1. For build scripts
     /// to call before they reset the tree. Called from a job's own build (BKT_WORKTREE set), that
@@ -107,6 +126,56 @@ struct ResetArgs {
 }
 
 #[derive(Args)]
+struct VerdictArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    #[command(flatten)]
+    vulns: crate::config::VulnsOpts,
+
+    /// The commit to examine (an upstream candidate, or a commit of a toboggan/* branch).
+    commit: String,
+
+    /// Examine against this revision in a temporary work tree instead of the files in the
+    /// repository's checkout (a kernel checkout takes a while).
+    #[arg(long)]
+    at: Option<String>,
+
+    /// Write the hunks that are missing and apply on their own, as a patch, to this file.
+    #[arg(long, value_name = "FILE")]
+    reduced: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ResolveArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    #[command(flatten)]
+    base: crate::config::BaseOpts,
+
+    /// The commit whose conflict to resolve.
+    commit: String,
+
+    /// Forget the recorded resolution instead.
+    #[arg(long)]
+    forget: bool,
+}
+
+#[derive(Args)]
+struct RefsArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    /// Fetch every reference tree that names a URL before looking.
+    #[arg(long)]
+    fetch: bool,
+
+    /// Commits to look up.
+    commits: Vec<String>,
+}
+
+#[derive(Args)]
 struct MergeArgs {
     #[command(flatten)]
     repo: crate::config::RepoOpts,
@@ -114,10 +183,10 @@ struct MergeArgs {
     /// The side branch to merge (for example toboggan/20261202-120000).
     branch: String,
 
-    /// The base the branch was tested on; when the checked-out branch is elsewhere, the merge is
-    /// flagged as producing a tree that was not built.
-    #[arg(long, env = crate::config::key::BASE)]
-    base: Option<String>,
+    /// Merge even though no build has passed the tree the merge makes (docs/verbs.md M5): the
+    /// result is then the user's to vouch for.
+    #[arg(long)]
+    untested: bool,
 }
 
 #[derive(Args)]
@@ -173,6 +242,11 @@ struct SquishArgs {
     #[arg(long)]
     no_build: bool,
 
+    /// Leave out the commits the newest integrate dropped (approved state, docs/verbs.md M2):
+    /// a merge's strict integrate does not meet them again.
+    #[arg(long)]
+    skip_approved: bool,
+
     /// Build timeout in seconds.
     #[arg(long, default_value_t = 1800)]
     timeout: u64,
@@ -180,6 +254,16 @@ struct SquishArgs {
     /// Maximum lines kept from a failing build log in the report.
     #[arg(long, default_value_t = 20)]
     excerpt_lines: usize,
+}
+
+#[derive(Args)]
+struct OverviewArgs {
+    #[command(flatten)]
+    repo: crate::config::RepoOpts,
+
+    /// The starting point the carried commits are counted from (BKT_BASE).
+    #[command(flatten)]
+    base: crate::config::BaseOpts,
 }
 
 #[derive(Args)]
@@ -400,8 +484,8 @@ struct BrowseArgs {
     #[arg(short = 'd', long)]
     daemon: bool,
 
-    /// Cores the background secure worker's builds may use (pinned with taskset, run at nice 19,
-    /// exported as BKT_JOBS). Unset or 0: the browser starts no worker of its own.
+    /// Cores the background secure worker's builds may use (pinned with taskset, run at niceness
+    /// BKT_BG_NICE, exported as BKT_JOBS). Unset or 0: the browser starts no worker of its own.
     #[arg(long, env = crate::config::key::BG_CORES)]
     bg_cores: Option<usize>,
 
@@ -695,8 +779,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Export(a)) => export_cmd(a),
         Some(Command::Cves(a)) => cves_cmd(a),
         Some(Command::Pending(a)) => pending_cmd(a),
+        Some(Command::Overview(a)) => overview_cmd(a),
         Some(Command::Squish(a)) => squish_cmd(a),
         Some(Command::Merge(a)) => merge_cmd(a),
+        Some(Command::Verdict(a)) => verdict_cmd(a),
+        Some(Command::Refs(a)) => refs_cmd(a),
+        Some(Command::Resolve(a)) => resolve_cmd(a),
         Some(Command::BuildSafe(a)) => build_safe_cmd(a),
         Some(Command::Secure(a)) => secure_cmd(a),
         Some(Command::Worker(a)) => {
@@ -800,6 +888,7 @@ fn follow_ref(base: &str, on_chain: bool) -> Option<String> {
 
 fn squish_cmd(a: SquishArgs) -> Result<()> {
     let repo = a.repo.resolve()?;
+    let repo_for_skip = repo.clone();
     let cfg = squish::Config {
         repo,
         base: a.base,
@@ -822,6 +911,11 @@ fn squish_cmd(a: SquishArgs) -> Result<()> {
         keep_going: a.keep_going,
         records_dir: a.records,
         max_excerpt_lines: a.excerpt_lines,
+        skip: if a.skip_approved {
+            crate::merge::approved_drops(&repo_for_skip)
+        } else {
+            Default::default()
+        },
     };
     if a.dry_run {
         print!("{}", squish::render_plan(&squish::plan(&cfg)?));
@@ -842,6 +936,13 @@ fn squish_cmd(a: SquishArgs) -> Result<()> {
     if out.halt.is_some() {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+fn overview_cmd(a: OverviewArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let origin = (a.base.base != "HEAD").then_some(a.base.base.as_str());
+    print!("{}", crate::overview::gather(&repo, origin)?.render());
     Ok(())
 }
 
@@ -1157,6 +1258,7 @@ fn browse_cmd(a: BrowseArgs) -> Result<()> {
         bg_cores: a.bg_cores.filter(|&n| n > 0),
         follow: follow_ref(&a.base.base, chain.is_some()),
         start_compiled: a.start_filter == "compiled",
+        origin: (a.base.base != "HEAD").then(|| a.base.base.clone()),
     };
     browse::run(cat, label, opts)
 }
@@ -1571,8 +1673,115 @@ fn build_safe_cmd(a: BuildSafeArgs) -> Result<()> {
     Ok(())
 }
 
+fn verdict_cmd(a: VerdictArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let sha = crate::git::resolve(&repo, &a.commit)?;
+    let index = match &a.vulns.vulns_dir {
+        Some(d) => Some(crate::annotate::CveIndex::build(d)?),
+        None => None,
+    };
+    // The temporary work tree lives beside the other job trees and is removed on drop.
+    let tree = match &a.at {
+        Some(at) => {
+            let at = crate::git::resolve(&repo, at)?;
+            let path = crate::git::common_dir(&repo)?
+                .join("benos-kernel-tool")
+                .join("verdict")
+                .join("worktree");
+            Some(crate::worktree::Worktree::create(&repo, &path, &at)?)
+        }
+        None => None,
+    };
+    let wt = tree.as_ref().map_or(repo.as_path(), |t| t.path());
+    let mut exam = crate::verdict::examine(wt, &sha, index.as_ref())?;
+    if !exam.verdict.is_included() {
+        exam.references = crate::reference::lookup(&repo, &sha).unwrap_or_default();
+    }
+    let subject = crate::git::git_out(&repo, &["log", "-n1", "--format=%s", &sha])?;
+    println!("{} {}", crate::git::short(&sha), subject.trim());
+    for l in exam.detail() {
+        println!("  {l}");
+    }
+    if let Some(out) = &a.reduced {
+        match crate::verdict::reduced_patch(wt, &sha)? {
+            Some(p) => {
+                std::fs::write(out, p).with_context(|| format!("writing {}", out.display()))?;
+                println!(
+                    "reduced patch (missing hunks that apply): {}",
+                    out.display()
+                );
+            }
+            None => println!("no missing hunk applies on its own; no reduced patch written"),
+        }
+    }
+    Ok(())
+}
+
+fn resolve_cmd(a: ResolveArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let sha = crate::git::resolve(&repo, &a.commit)?;
+    let onto = crate::git::resolve(&repo, &a.base.base)?;
+    let done = if a.forget {
+        crate::resolve::forget(&repo, &sha, &onto)?
+    } else {
+        crate::resolve::interactive(&repo, &sha, &onto)?
+    };
+    println!("{}", done.message(crate::git::short(&sha)));
+    Ok(())
+}
+
+fn refs_cmd(a: RefsArgs) -> Result<()> {
+    let repo = a.repo.resolve()?;
+    let refs = crate::config::references();
+    if refs.is_empty() {
+        println!(
+            "no reference trees: set {} to name=<ref> or name=<url>#<branch> entries",
+            crate::config::key::REFERENCE
+        );
+        return Ok(());
+    }
+    if a.fetch {
+        for line in crate::reference::fetch_all(&repo) {
+            println!("{line}");
+        }
+    }
+    for (r, tip) in crate::reference::tips(&repo, &refs) {
+        let source = r.url.as_deref().unwrap_or("(this repository)");
+        match tip {
+            Ok(t) => {
+                println!(
+                    "{}: {source} {} at {}",
+                    r.name,
+                    r.branch,
+                    crate::git::short(&t)
+                );
+                if crate::reference::contained(&repo, &t) {
+                    println!(
+                        "  already contained in HEAD: it carries nothing this tree lacks and is \
+                         skipped in lookups; name a tree that is not merged here"
+                    );
+                }
+            }
+            Err(e) => println!("{}: {source} {}: {e}", r.name, r.branch),
+        }
+    }
+    for c in &a.commits {
+        let sha = crate::git::resolve(&repo, c)?;
+        let subject = crate::git::git_out(&repo, &["log", "-n1", "--format=%s", &sha])?;
+        println!("\n{} {}", crate::git::short(&sha), subject.trim());
+        let hits = crate::reference::lookup(&repo, &sha)?;
+        if hits.is_empty() {
+            println!("  no reference tree carries or reverts it");
+        }
+        for h in hits {
+            println!("  {}", h.line());
+        }
+    }
+    Ok(())
+}
+
 fn merge_cmd(a: MergeArgs) -> Result<()> {
-    let m = crate::merge::merge(&a.repo.repo, &a.branch, a.base.as_deref())?;
+    let m = crate::merge::merge(&a.repo.repo, &a.branch, a.untested)?;
     println!(
         "merged {} into {}: {} commit(s), merge commit {}",
         a.branch,
@@ -1580,11 +1789,14 @@ fn merge_cmd(a: MergeArgs) -> Result<()> {
         m.commits,
         crate::git::short(&m.head)
     );
+    if let Some(note) = m.edits_note() {
+        println!("{note}");
+    }
     if m.untested {
-        println!(
-            "note: {} was not at the base the branch was tested on; the merged tree has not been built",
-            m.into
-        );
+        println!("note: merged with --untested; no build has passed the merged tree");
+    }
+    for b in &m.retired {
+        println!("retired {b} to the attic: {} holds it", m.into);
     }
     println!(
         "nothing was pushed. Undo with: git reset --hard ORIG_HEAD. Keep working on it with: \

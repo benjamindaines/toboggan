@@ -193,3 +193,45 @@ fn list_prints_the_window_and_skipped_bar() {
     assert!(text.contains("skipped: 1 CVE fix(es)"), "{text}");
     assert!(text.contains(" tree "), "{text}");
 }
+
+/// History below the base with a non-UTF-8 subject (a Latin-1 commit recorded without an encoding
+/// header) streams in with the bad bytes replaced; the read does not fail.
+#[test]
+fn history_with_non_utf8_subject_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-q", "-b", "main"], None);
+    git(repo, &["config", "user.email", "t@example.com"], None);
+    git(repo, &["config", "user.name", "test"], None);
+    git(repo, &["config", "commit.gpgsign", "false"], None);
+
+    let first = commit(repo, "h.c", "1\n", "history one", "2024-01-01T00:00:00Z");
+    // `git commit` re-encodes a non-UTF-8 message, so the commit object is written by hand:
+    // "caf\xe9" is Latin-1 e-acute, invalid as UTF-8, with no encoding header.
+    let tree = git(repo, &["rev-parse", "HEAD^{tree}"], None);
+    let mut obj = format!(
+        "tree {tree}\nparent {first}\nauthor t <t@example.com> 1706745600 +0000\n\
+         committer t <t@example.com> 1706745600 +0000\n\n"
+    )
+    .into_bytes();
+    obj.extend_from_slice(b"caf\xe9 subject\n");
+    let raw = repo.join("raw-commit");
+    std::fs::write(&raw, &obj).unwrap();
+    let latin1 = git(
+        repo,
+        &["hash-object", "-t", "commit", "-w", raw.to_str().unwrap()],
+        None,
+    );
+    git(repo, &["reset", "-q", "--hard", &latin1], None);
+    let base = commit(repo, "h.c", "3\n", "history three", "2024-03-01T00:00:00Z");
+    git(repo, &["branch", "upstream"], None);
+
+    let mut cat = Catalog::open(repo, &base, "upstream", None).unwrap();
+    assert_eq!(cat.load_history(10).unwrap(), 3);
+    assert!(cat.history_done());
+    let subjects: Vec<&str> = cat.rows.iter().map(|r| r.subject.as_str()).collect();
+    assert!(
+        subjects.contains(&"caf\u{fffd} subject"),
+        "subjects: {subjects:?}"
+    );
+}

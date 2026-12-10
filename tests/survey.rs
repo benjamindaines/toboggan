@@ -222,3 +222,61 @@ fn ancestry_of_many_shas_in_one_walk_with_a_cache() {
         std::fs::read_to_string(repo.join(".git/benos-kernel-tool/ancestry").join(&b)).unwrap();
     assert!(cached.contains(&format!("{side} 0")) && cached.contains(&format!("{a} 1")));
 }
+
+/// Ben's f2fs case: the tree carries an Android `UPSTREAM:` pick of a mainline fix from history it
+/// shares with upstream; upstream later gained the stable copy of the same fix (`commit X
+/// upstream`), with other context and so another patch id. The stable copy is in the tree.
+#[test]
+fn a_stable_copy_of_a_fix_the_tree_carries_as_an_android_pick_is_in_the_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    commit(&repo, "r.c", "root");
+    let mainline = "cad83c968c2ebe97905f900326988ed37146c347";
+    // Shared history: the Android pick.
+    let android = commit(
+        &repo,
+        "f2fs.c",
+        &format!("UPSTREAM: f2fs: fix to avoid racing\n\n(cherry picked from commit {mainline})"),
+    );
+    let fork = git(&repo, &["rev-parse", "HEAD"]);
+    // Upstream: unrelated work, then the stable copy (a different line, so a different patch).
+    git(&repo, &["checkout", "-q", "-b", "upstream"]);
+    commit(&repo, "o.c", "other: unrelated");
+    let stable = commit(
+        &repo,
+        "f2fs2.c",
+        &format!("f2fs: fix to avoid racing\n\ncommit {mainline} upstream."),
+    );
+    // The tree: vendor work on top of the shared history.
+    git(&repo, &["checkout", "-q", "-b", "tree", &fork]);
+    let base = commit(&repo, "v.c", "vendor: patchback");
+
+    let survey = toboggan::survey::run(&repo, &base, "upstream", None);
+    assert_eq!(
+        survey.carried_as.get(&stable),
+        Some(&(android.clone(), mainline.to_string())),
+        "{:?}",
+        survey.notes
+    );
+    let mut cat = Catalog::open(&repo, &base, "upstream", None).unwrap();
+    cat.apply_survey(survey);
+    let row = cat.rows.iter().find(|r| r.sha == stable).unwrap();
+    assert!(row.present());
+
+    // A stack on the base does not apply the stable copy again.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    let mut stack = Vec::new();
+    match toboggan::stack::apply(&repo, &mut stack, &stable, "f2fs").unwrap() {
+        toboggan::stack::Step::Included(e) => {
+            assert_eq!(e.verdict, toboggan::verdict::Verdict::SameOrigin);
+            assert!(e.summary().contains(&android[..12]), "{}", e.summary());
+        }
+        other => panic!("expected already carried, got {other:?}"),
+    }
+    assert!(stack.is_empty());
+}

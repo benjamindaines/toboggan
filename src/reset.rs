@@ -41,15 +41,20 @@ fn confirm(o: &Options, q: &str) -> bool {
     read && ans.trim_start().to_ascii_lowercase().starts_with('y')
 }
 
-/// Disk the tool holds that no current job needs: the work trees and build output of runs other
-/// than the shared one (left by versions that checked out and built per run), and state
-/// directories moved aside by an earlier reset. Each entry with its size in bytes.
+/// Disk the tool holds that no current job needs: the work trees and build output of sweep runs
+/// and of squish / integrate runs other than the shared ones (left by versions that checked out
+/// and built per run, `spine::shared_dir`, `squish::shared_build_dir`), and state directories
+/// moved aside by an earlier reset. Each entry with its size in bytes. The runs' verdicts,
+/// reports and logs are not listed: they are small and the browser reads them.
 pub fn reclaimable(repo: &Path) -> Vec<(PathBuf, u64)> {
     let Ok(common) = git::common_dir(repo) else {
         return Vec::new();
     };
     let mut v = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(common.join("benos-kernel-tool").join("runs")) {
+    for kind in ["runs", "squish"] {
+        let Ok(entries) = std::fs::read_dir(common.join("benos-kernel-tool").join(kind)) else {
+            continue;
+        };
         for e in entries.flatten() {
             if e.file_name() == "shared" {
                 continue;
