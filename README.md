@@ -21,6 +21,8 @@ Test stacks are built as branches, tools are included to "squish" these side bra
 
 Trivially triage and apply hundreds of commits in a single day. 
 
+Fully scriptable and hookable. It is possible to completely automate the process or even to build a whole new or custom UI of any kind; the background daemon connects via socket or ooga-booga it with bash commands and json outputs. 
+
 ## Classification
 
 | status           | meaning                                                            |
