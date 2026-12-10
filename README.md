@@ -13,10 +13,13 @@
 
 # toboggan
 
-Backport triage for ACK android12-5.10 fixes into the Q25 kernel. For each candidate commit the spine
-resets a reused work tree to the target base, cherry-picks the candidate, and — when it applies cleanly
-— runs a configurable build command, then classifies the outcome.
+Backport triage for Android ACK fixes into downstream kernels. Does cumlative recursive builds, while minimizing storage consumption as much. as possible. Scans commits to identify those which are irrelevant, introduce published CVEs, fix published CVEs, as well as those which conflict or break the build. When a stack of commits doesn't build, the stack is bisected to identify which commit breaks it. Breakage is identified on a file / line level. A/B choices are remembered and applied in future conflicts. Additionally, a reference / upstream or sibling repo can be used to see how the conflict / breakage has been solved by repos. 
 
+Background processing of incoming CVEs, a report and list of potential patches will be ready to greet you when opening the app (after an initial scan of your tree). CVE introduction commits are highlighted as well as their fixes. Revert commits with no fixes, patch those that can be patched. 
+
+Test stacks are built as branches, tools are included to "squish" these side branches into a unified stack for externally building and testing on hardware, once validated, merge into your main tree and reclaim your drive space. 
+
+Trivially triage and apply hundreds of commits in a single day. 
 
 ## Classification
 
